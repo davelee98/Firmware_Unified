@@ -15,7 +15,7 @@ the device through the OpenDisplay API and kept on storage the boards already ha
 **Recommendation in one paragraph:** store the **panel-ready byte stream** (option A below) in a
 small self-describing container, written through a new `od_hal_fs` seam, and run the slideshow
 from the **action table** with two new triggers (`WAKE` for targets that deep-sleep, `TIMER` for
-those that stay awake) and one new effect (`DISPLAY_NEXT`).
+those that stay awake) and three new effects (`DISPLAY_NEXT`, `DISPLAY_PREV`, `DISPLAY_RANDOM`).
 Ship the slideshow first on the slot store that already exists (phase 0, no filesystem at all),
 then add the filesystem store on ESP32's internal flash partition and on the nRF54LM20A's
 onboard NOR. **Target scope is BG22, nRF52840, both nRF54 boards and every ESP32 board**; § 5.5
@@ -298,9 +298,8 @@ the next "device does X by itself" request costs an enum value, not a struct.
 
 - **`OD_ACTION_TRIG_TIMER` = 8.** `trigger_arg` = period in minutes, 1..65535 (≈ 45 days); 0 is
   inactive. Fires on the period boundary whether the device was awake or woke for it.
-- **`OD_ACTION_EFF_DISPLAY_NEXT` = 5.** `arg0` = 0 next, 1 previous, 2 random, 3 first;
-  `arg1` = source, 0 slot store, 1 media store. Skips entries that are not displayable; silently
-  does nothing on an empty store (as `DISPLAY_SLOT` does when its request would NACK).
+- **Three image effects** — `DISPLAY_NEXT` = 5, `DISPLAY_PREV` = 6, `DISPLAY_RANDOM` = 7 —
+  specified under "Image actions" below.
 
 - **`OD_ACTION_TRIG_WAKE` = 9: rotate on wake.** Fires once each time the device comes out of
   deep sleep. `trigger_arg` low byte = wake-reason mask (bit0 timer, bit1 button, bit2 other;
@@ -308,6 +307,75 @@ the next "device does X by itself" request costs an enum value, not a struct.
 
 Readers that do not know these values already count the entry as inactive, so the addition is a
 MINOR protocol change.
+
+#### Image actions
+
+Three device-local effects, usable from any trigger (wake, timer, button, NFC, temperature,
+host). All three act on one shared **cursor**: the image the device last showed from its store.
+
+| Effect | Value | Shows |
+|---|---|---|
+| `OD_ACTION_EFF_DISPLAY_NEXT` | 5 | The playable image after the cursor; **after the last, the first** |
+| `OD_ACTION_EFF_DISPLAY_PREV` | 6 | The playable image before the cursor; **before the first, the last** |
+| `OD_ACTION_EFF_DISPLAY_RANDOM` | 7 | A playable image chosen at random, never the one at the cursor when there is another |
+
+Arguments, the same for all three:
+
+- `arg0` — flags. bit0 `RESTART`: ignore the cursor; `NEXT` shows the first image, `PREV` the
+  last, `RANDOM` may pick any image including the current one. Other bits 0.
+- `arg1` — source: 0 = slot store, 1 = media store. A source this build does not have makes
+  the entry inactive at load, like `DISPLAY_SLOT` on ESP32 today.
+
+Three separate effect values rather than one effect with a mode byte: a table reads as what it
+does, each is independently "known or inactive" to an older reader, and `arg0` stays free.
+
+**The playable set** is every image in the source that could be displayed right now: VALID,
+and rendered for the configured panel. It is ordered by slot index / file id, ascending. It is
+evaluated when the effect runs, not cached, so an upload or delete takes effect on the next
+step with no extra command. Empty slots, torn writes and foreign-geometry files are simply not
+in the set — they are stepped over, never shown and never an error.
+
+**Rules**
+
+| Case | Behaviour |
+|---|---|
+| Wrap | `NEXT` from the last playable image goes to the first; `PREV` from the first goes to the last. Always, with no option to stop at the ends |
+| Empty set | The effect does nothing and the sequence continues, as `DISPLAY_SLOT` does when its request would be refused. Counted in a "skipped" statistic |
+| One image | `NEXT` and `PREV` re-show it only if it is not what the glass already shows; otherwise nothing is drawn — no pointless 20-second refresh. `RANDOM` likewise |
+| No cursor yet (cold boot, store just mounted) | `NEXT` shows the first image, `PREV` the last, `RANDOM` any |
+| Cursor's image was deleted or replaced | The cursor keeps its *position*: `NEXT` goes to the first playable image with a higher index, `PREV` to the first with a lower one, wrapping. Nothing jumps back to the start |
+| Host pushes a live image to the panel | Cursor unchanged. The next `NEXT` continues from where the rotation was, so a temporary notice does not reset a slideshow |
+| Host shows a stored image by command (`0x004B` / `CMD_MEDIA_DISPLAY`) or a `DISPLAY_SLOT` effect runs | Cursor moves to that image, so `NEXT` / `PREV` continue from what is on the glass |
+| Transfer in progress, panel busy, or a display already queued | The step is skipped and the cursor does **not** advance |
+| The display fails after being queued | The cursor has already moved; the next step carries on. The failure is counted |
+| Two sources (slots and files) on one device | One cursor per source; an effect only moves the cursor of the source it names |
+
+**Random**
+
+- Uniform over the playable set minus the current image. No immediate repeat is the only
+  guarantee in v1.
+- Seeded from the target's hardware random source through the HAL, not from a fixed seed, so
+  two identical devices do not show the same sequence.
+- A "shuffle" mode (every image once before any repeats) is deliberately left out of v1: it
+  needs per-image state that must survive deep sleep. For the slot store that is one 32-bit
+  mask and could be added later behind an `arg0` flag; for the file store it is unbounded.
+
+**State**
+
+- Per source: the cursor (index or id), and whether the glass currently shows that image.
+  Kept where it survives the target's sleep (see "rotate on wake" below), lost on a cold boot.
+- Visible to a host: cursor and the skipped / failed counts in `CMD_MEDIA_INFO` (and, for the
+  slot store, appended to `CMD_ACTION_INFO`), so a host can tell what a device is showing
+  without a camera.
+- Exercisable without the physical trigger: a `HOST` entry with one of these effects, fired by
+  `CMD_ACTION_FIRE` (`0x004D`). No new host command is needed for next / previous / random.
+
+**Typical tables**
+
+- Two-button frame: `BUTTON 1 → DISPLAY_NEXT`, `BUTTON 2 → DISPLAY_PREV`.
+- One-button frame: `BUTTON 1 → DISPLAY_NEXT`; `BOOT → DISPLAY_NEXT (restart)`.
+- Shuffled photo frame: `WAKE (timer) → DISPLAY_RANDOM`, `WAKE (button) → DISPLAY_NEXT`.
+- Tap to change: `NFC_FIELD → DISPLAY_RANDOM`.
 
 #### Two ways to drive a rotation
 
@@ -326,7 +394,7 @@ period. Both can be in one table. Typical tables:
 
 - Battery ESP32: `WAKE (timer, every wake) → DISPLAY_NEXT`, `WAKE (button) → DISPLAY_NEXT`.
 - Sleep every 15 min, rotate hourly: `WAKE (timer, N = 4) → DISPLAY_NEXT`.
-- nRF52840: `TIMER 60 → DISPLAY_NEXT`, `BUTTON 1 → DISPLAY_NEXT`, `BUTTON 2 → DISPLAY_NEXT previous`.
+- nRF52840: `TIMER 60 → DISPLAY_NEXT`, `BUTTON 1 → DISPLAY_NEXT`, `BUTTON 2 → DISPLAY_PREV`.
 
 Rules specific to rotate on wake:
 
@@ -343,12 +411,12 @@ Rules specific to rotate on wake:
   go back to sleep until the refresh has finished.
 - **A host that connects during the wake wins**: if an upload starts before the slide is drawn,
   the slide is skipped for this wake and the cursor does not advance.
-- **First boot shows the first slide** only if the table also has a `BOOT → DISPLAY_NEXT first`
+- **First boot shows the first slide** only if the table also has a `BOOT → DISPLAY_NEXT (restart)`
   entry; rotate on wake by itself changes nothing until the first sleep ends.
 - A target that never deep-sleeps loads a `WAKE` entry as inactive, visible in
   `CMD_ACTION_INFO`.
 
-- **Order** in v1 is ascending id; the host controls it by choosing ids. An explicit playlist
+- **Order** in v1 is ascending index / id; the host controls it by choosing them. An explicit playlist
   with per-slide durations is a later addition (a `/od/playlist.bin` of ids), not needed to ship.
 - **Cursor** survives sleep without wearing flash: ESP32 RTC memory, Nordic retained RAM /
   plain RAM (it idles system-on), BG22 RAM in EM2. Lost on a cold boot, where it restarts at the
@@ -447,7 +515,7 @@ plus its hardware rows in `docs/HARDWARE_VERIFICATION_CHECKLIST.md`.
 |---|---|---|---|
 | **0a. Slot-path prerequisites** | Fix the BG22 defects in report § 8 (displayed etag set by a stored upload; pending slot display not cancelled; flash left awake). Move slot erase out of the blocking `_sync` wrappers or feed the watchdog across it. Add wire-corpus vectors and handler tests for `0x0047`–`0x004D`. File the spec corrections upstream | BG22, XIAO nRF52840 | Host tests reproduce each defect, then pass. BG22 idle current with the store mounted. Checklist's stale temperature-chatter row re-run |
 | **0b. Action runner on Nordic** | Link `APP_ACTION` and write the `od_action_app` adapter for `nordic-zephyr`, so `0x004C`/`0x004D` answer instead of NACKing | XIAO nRF52840, nRF54L15, nRF54LM20A | `ACTION_FIRE` → LED on all three boards; `DISPLAY_SLOT` on the nRF52840 |
-| **0c. Slideshow on the slot store** | `DISPLAY_NEXT` effect, `od_slideshow.c`, sleep-surviving cursor; `WAKE` trigger on the deep-sleeping targets (ESP32, BG22) and `TIMER` with its per-target source on the others (§ 5.4) | BG22, XIAO nRF52840 for slides; ESP32 and nRF54 take the trigger and effect but have no store yet | Host tests for period, skip-when-busy, pending-while-running, wrap, empty store. On glass: 3+ slots rotate unattended for 24 h; button next/previous; idle current unchanged between slides. Rotate on wake on BG22 through EM4 with the cursor intact. On ESP32: `WAKE` → LED on timer and button wakes, `BOOT` not fired by them. On nRF54: `TIMER` → LED |
+| **0c. Slideshow on the slot store** | `DISPLAY_NEXT` / `DISPLAY_PREV` / `DISPLAY_RANDOM` effects, `od_slideshow.c`, sleep-surviving cursor; `WAKE` trigger on the deep-sleeping targets (ESP32, BG22) and `TIMER` with its per-target source on the others (§ 5.4) | BG22, XIAO nRF52840 for slides; ESP32 and nRF54 take the trigger and effect but have no store yet | Host tests for every row of the image-action rules table (wrap both ways, empty set, single image, deleted cursor image, host display moves the cursor, live upload does not), random never repeating the current image, period, skip-when-busy, pending-while-running. On glass: 3+ slots rotate unattended for 24 h; button next/previous; idle current unchanged between slides. Rotate on wake on BG22 through EM4 with the cursor intact. On ESP32: `WAKE` → LED on timer and button wakes, `BOOT` not fired by them. On nRF54: `TIMER` → LED |
 | **1. Seam and core** | `od_hal_fs.h`, `od_media.c`, container, atomic commit, RAM-FS fake with power-cut injection and "medium gone" injection, fuzz target, shared-boundary checks extended | host only | Power cut at every write index never yields a displayable corrupt file or a stuck store; ASan/UBSan clean |
 | **2. Wire family + file sink** | `od_cmd_media.c`, divert sink in `od_xfer`, `READ_IDENT` bit, corpus vectors in `tests/vectors/dispatch.json`, experimental opcodes in `od_dispatch_ops.h` until upstream assigns them | host + every ESP32 board, on the **internal partition** | Upload → list → display → delete on an ESP32-S3, plaintext and encrypted, raw and compressed, `0x0070` and PIPE. Rotate on wake (`WAKE → DISPLAY_NEXT` source 1) over at least 20 consecutive deep-sleep cycles, with divider and button wake; wake time and energy per slide measured. All 11 board configs build; "full" is refused cleanly on a 4 MB board |
 | **3. nRF54LM20A filesystem backend** | Zephyr `fs_*` adapter, enable the board's `jedec,spi-nor` node, littlefs on the 8 MB part, deep power-down between uses | XIAO nRF54LM20A | Same matrix as phase 2; idle current with the part asleep |
