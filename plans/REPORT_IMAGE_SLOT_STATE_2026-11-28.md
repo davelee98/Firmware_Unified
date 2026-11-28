@@ -208,7 +208,7 @@ are ahead of it (frames plan, decision D0).
 - New action trigger and effect values (timer, next), plus a wake source that survives BG22 EM4
   and ESP32 deep sleep, which today lose all runner state.
 
-## 10. Consequences for the two plans (not yet applied to them)
+## 10. Consequences for the two plans (applied to the frames plan in the following commit)
 
 1. **Frames plan § 1 overstates the store's reach**: it says "BG22 + Nordic"; only the XIAO
    nRF52840 has it, not the nRF54 boards.

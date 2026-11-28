@@ -170,7 +170,7 @@ Each phase ends with the full gate (`tools/check.sh --targets`) and its hardware
 | **S1. ESP32 backend on a dedicated bus** | `od_hal_fs_esp.c` gains FAT over sdspi (then SDMMC), mount on demand, power sequencing from config, backend selection, new error codes. Host fake gains "no card / pulled" scripts | Upload → list → display → delete on a card, plaintext and encrypted, raw and compressed, `0x0070` and PIPE. Slideshow across deep sleep. Sleep current unchanged from the no-card baseline. Three or more card brands |
 | **S2. Robustness** | Every row of § 3.7 on hardware; `CMD_MEDIA_FORMAT`; exFAT and unformatted cards; damaged-FAT images in host tests | Each row observed and recorded; no hang, no watchdog reset, device stays reachable |
 | **S3. Host tooling** *(external follow-up — `py-opendisplay`)* | "Prepare card" command; `media` commands report the backend | A PC-prepared card displays with no BLE upload |
-| **S4. Nordic** | Zephyr disk access + FAT behind the same seam | Only when a Nordic board with a socket exists; skipped, not faked, otherwise |
+| **S4. Nordic (nRF52840, nRF54)** | Zephyr disk access + FAT behind the same seam; the only route to a store on the nRF54L15, which has no flash to spare (frames plan D7) | Only when a Nordic board with a socket exists; skipped, not faked, otherwise |
 | **S5. Optional** | Shared panel/SD bus; pre-dithered BMP reader | Separate decisions (D3, D4) |
 
 ## 5. Files touched (expected)

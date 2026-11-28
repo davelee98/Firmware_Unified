@@ -5,6 +5,10 @@
 **Companion plan:** [PLAN_SD_CARD_BACKEND_2026-11-28.md](PLAN_SD_CARD_BACKEND_2026-11-28.md) adds
 an SD card as a storage backend. It depends on this plan; this plan does not depend on it.
 
+**Evidence base:** [REPORT_IMAGE_SLOT_STATE_2026-11-28.md](REPORT_IMAGE_SLOT_STATE_2026-11-28.md)
+("the report") records what the existing image-slot code does, with file references. Where this
+plan states a fact about existing code, the report is the source.
+
 **Goal:** a device shows a rotating set of images with no host connected. The images are put on
 the device through the OpenDisplay API and kept on storage the boards already have.
 
@@ -12,7 +16,9 @@ the device through the OpenDisplay API and kept on storage the boards already ha
 small self-describing container, written through a new `od_hal_fs` seam, and run the slideshow
 from the **action table** with one new trigger (`TIMER`) and one new effect (`DISPLAY_NEXT`).
 Ship the slideshow first on the slot store that already exists (phase 0, no filesystem at all),
-then add the filesystem store on ESP32's unused internal flash partition. Do **not** build
+then add the filesystem store on ESP32's internal flash partition and on the nRF54LM20A's
+onboard NOR. **Target scope is BG22, nRF52840, both nRF54 boards and every ESP32 board**; § 5.5
+says what each one gets. Do **not** build
 on-device JPEG/PNG decoding and dithering in the first release; § 3 says why and § 9 keeps a
 gated slot for it.
 
@@ -22,18 +28,28 @@ gated slot for it.
 
 | Piece | Where | What it gives | What it lacks for this feature |
 |---|---|---|---|
-| Image store, fixed slots in raw SPI NOR | `shared/core/od_imgstore.c`, `od_flash_nor.c`; opcodes `0x0047`–`0x004B` | Upload once (`CMD_FLASH_PRELOAD` diverts the next `0x0070`), display later (`CMD_FLASH_DISPLAY`), CRC-32 digest, torn-write guard, geometry-bound | ≤ 32 slots, one fixed slot size, stores inflated frames only, no filesystem, **not on ESP32** (`OD_CAP_IMGSTORE` is BG22 + Nordic) |
-| Action table `0xB2` | `shared/core/od_action.c`; `0x004C`/`0x004D` | Trigger → effect sequences run locally; `OD_ACTION_EFF_DISPLAY_SLOT` already shows a stored image on a button, NFC, temperature or host trigger. On BG22 and ESP32 | **No timer trigger, no "next image" effect** — exactly the two things a slideshow needs |
+| Image store, fixed slots in raw SPI NOR | `shared/core/od_imgstore.c`, `od_flash_nor.c`; opcodes `0x0047`–`0x004B` | Upload once (`CMD_FLASH_PRELOAD` diverts the next `0x0070`), display later (`CMD_FLASH_DISPLAY`), CRC-32 digest, torn-write guard, geometry-bound | ≤ 32 slots, one fixed slot size, stores inflated frames only, no filesystem. **Only on BG22 and the XIAO nRF52840** — not on ESP32, and not on the nRF54 boards |
+| Action table `0xB2` | `shared/core/od_action.c`; `0x004C`/`0x004D` | Trigger → effect sequences run locally; `OD_ACTION_EFF_DISPLAY_SLOT` already shows a stored image on a button, NFC, temperature or host trigger. Runs on BG22 and ESP32 | **No timer trigger, no "next image" effect.** **Not linked on any Nordic board**: the XIAO routes `0x004C`/`0x004D` and NACKs both |
 | Transfer plane | `od_xfer*.c`, `od_pipe.c`, `od_zlib_pump.c` | Shared wire parsing, SACK, inflate, encryption for `0x0070` / `0x0080` uploads | The sink is the panel or a slot; a file sink is new |
-| ESP32 partition tables | `targets/esp32-idf/partitions/*.csv` | A `spiffs` data partition nothing uses: 3.4 MB on the 16 MB table | — |
+| ESP32 partition tables | `targets/esp32-idf/partitions/*.csv` | A `spiffs` data partition nothing uses, on every board: 19.4 MB (32 MB boards), 3.4 MB (16 MB), 1.5 MB (8 MB), 128 KB (4 MB) | The 4 MB boards have room for a handful of small frames only |
+| nRF54LM20A onboard NOR | `targets/nordic-zephyr/boards/seeed/xiao_nrf54lm20a/nrf54lm20a_cpuapp_common.dtsi` | An 8 MB PY25Q64HA on `spi00`, described as `jedec,spi-nor` | The node is `status = "disabled"`; nothing uses the part |
+| nRF54L15 | `docs/HARDWARE_MATRIX.md` | 1428 KB RRAM, dual-slot MCUboot | **No external flash and no spare internal space** — nowhere to put frames today |
 | Timer deep sleep | `SystemConfig.deep_sleep_time_seconds`, `targets/esp32-idf/src/main.cpp` | ESP32 timer wake exists | The action table's `BOOT` does not fire on a deep-sleep wake; there is no "why did I wake" input to the runner |
 
 Two consequences:
 
 1. **A slideshow does not need a filesystem.** Timer trigger + next effect over the existing slot
-   store is a small change and delivers the user-visible feature on BG22 and the XIAO nRF52840.
-2. **The filesystem buys capacity, variable-size and compressed files, and ESP32 support** — not
-   the slideshow itself. The plan is ordered accordingly.
+   store delivers the user-visible feature on BG22 directly, and on the XIAO nRF52840 once the
+   action runner is linked there (phase 0b) — a prerequisite, not a detail.
+2. **The filesystem buys capacity, variable-size and compressed files, and ESP32 and nRF54
+   support** — not the slideshow itself. The plan is ordered accordingly.
+3. **The slot path has defects that a slideshow would exercise daily** (report § 8): on BG22 a
+   stored upload sets the displayed etag, a queued slot display is never cancelled by an upload,
+   and the flash part is left awake after mount; on both targets erases block inside command
+   handlers. Phase 0a fixes these before anything is built on top.
+4. **The `0x0047`–`0x004D` family has no wire-corpus vectors and no handler tests.** The new
+   family must not repeat that; phase 0a closes the existing gap first so there is a pattern to
+   copy.
 
 One thing to fix before any protocol work: `shared/protocol/*.h` is described as a byte-for-byte
 copy of `../opendisplay-protocol`, but upstream `main` (`1080d79`, 2026-09-03) has no `0x0047`
@@ -259,7 +275,14 @@ Deliberate choices:
 
 - **Upload reuses the transfer plane.** No new data plane, so SACK, PIPE windows, inflate and
   encryption are untouched and "no target owns wire parsing" stays true. The divert is a third
-  sink beside panel and slot.
+  sink beside panel and slot, on the pattern the slot store already uses: the arm is checked in
+  the target's `begin_full`, which both `0x0070` and a PIPE full upload reach. (PIPE is therefore
+  already diverted to a slot on Nordic today; the protocol header's "applies ONLY to 0x0070" is
+  what is out of date, and is corrected upstream as a follow-up.) Diverting `0x0085` is new and
+  needs the drive mode recorded in the container.
+- **One pending display, as today**, but the queue is cancelled when an upload starts on every
+  target, and a slideshow-initiated display that fails is counted and visible in
+  `CMD_MEDIA_INFO` rather than silent.
 - **No generic file read/write in v1.** A general blob plane is only needed for JPEG/PNG (§ 9)
   and is a separate, larger security review.
 - `CMD_READ_IDENT` gains a flag bit "media store present" so a host can tell before probing
@@ -287,10 +310,21 @@ MINOR protocol change. A typical table: `TIMER 60 → DISPLAY_NEXT`, `BUTTON 1 �
 - **Cursor** survives sleep without wearing flash: ESP32 RTC memory, Nordic retained RAM /
   plain RAM (it idles system-on), BG22 RAM in EM2. Lost on a cold boot, where it restarts at the
   first id. Reported in `CMD_MEDIA_INFO`.
-- **Wake plumbing (ESP32):** the timer wake must reach the action runner as a `TIMER` event, and
-  the device must sleep for `min(deep_sleep_time_seconds, time to next slide)`. A slide wake
-  still opens the normal advertising window so a host can reach the device; it does not extend
-  `min_wake_time_seconds`.
+- **The timer is owned by the target, not by the runner's step delays.** The runner loses all
+  state across deep sleep and, on BG22, its delays only advance when something else wakes the
+  superloop. So `TIMER` is an *event* each target raises from a wake source that survives its
+  own sleep mode, and the next-due time lives beside the cursor:
+
+  | Target | Sleep between slides | Timer source | Note |
+  |---|---|---|---|
+  | ESP32 | timer deep sleep | `esp_sleep` timer wake; sleep for `min(deep_sleep_time_seconds, time to next slide)` | The wake reason must reach the runner as `TIMER`. `BOOT` is already skipped on a deep-sleep wake |
+  | BG22 | EM2 | `sl_sleeptimer` | An EM4 wake is a reset that re-fires `BOOT` and loses the cursor; a device with a `TIMER` entry must not enter EM4, or must be given a retained cursor — decision D9 |
+  | nRF52840, nRF54 | system-on idle | kernel timer (RTC / GRTC) | RAM is retained, so cursor and phase survive |
+
+  A slide wake still opens the normal advertising window so a host can reach the device; it
+  does not extend `min_wake_time_seconds`.
+- **A trigger that arrives while a sequence runs is dropped today.** A `TIMER` event must not be
+  lost to an LED sequence: it stays pending until the runner is idle.
 - **Refresh hygiene:** slides are full refreshes. If a later revision lets a slide use a fast
   drive mode, the runner forces a stock full refresh every N slides, as OpenEPaperLink does.
 - **Later option:** a radio-off slideshow mode (no advertising between slides) for maximum
@@ -304,12 +338,29 @@ MINOR protocol change. A typical table: `TIMER 60 → DISPLAY_NEXT`, `BUTTON 1 �
 
 | Backend | Filesystem | Targets | Notes |
 |---|---|---|---|
-| Raw slots (existing) | none | BG22, Nordic | Unchanged; phase 0 runs the slideshow on it |
-| Internal flash partition | littlefs | ESP32 (rename the idle `spiffs` partition; 4 MB boards have little or none) | No extra hardware and no pin config — the first filesystem backend |
-| External SPI NOR | littlefs | Nordic, where a board has a part to spare | Power-loss-safe, wear-levelled, ~1 µA in deep power-down |
+| Raw slots (existing) | none | BG22, XIAO nRF52840 | Unchanged apart from the phase 0a fixes; phase 0c runs the slideshow on it |
+| Internal flash partition | littlefs | every ESP32 board (rename the idle `spiffs` partition) | No extra hardware and no pin config — the first filesystem backend |
+| Onboard SPI NOR | littlefs | XIAO nRF54LM20A (8 MB PY25Q64HA, Zephyr `jedec,spi-nor`) | Power-loss-safe, wear-levelled; the part must be put in deep power-down between uses |
 
+What each target ends up with:
+
+| Target | Store | Slideshow arrives in | Open point |
+|---|---|---|---|
+| BG22 | slot store (external NOR on config pins) | phase 0c | The shipped preset has no MISO pin, so the store is unmounted on stock units (report § 4) |
+| XIAO nRF52840 | slot store (2 MB module flash) | phase 0c | Flash pins are hard-coded |
+| ESP32, 8 / 16 / 32 MB boards | media store, 1.5 / 3.4 / 19.4 MB | phase 2 | — |
+| ESP32, 4 MB boards (`c3-n4`, `c6-n4`, `esp32-n4`, `esp32-wrover-e-n4r8`, `s3-n4r2`) | media store, 128 KB | phase 2 | Enough for about 7 small mono frames and for no large colour frame. Growing it means shrinking the OTA slots — decision D8 |
+| XIAO nRF54LM20A | media store, 8 MB | phase 3 | — |
+| XIAO nRF54L15 | **none available** | blocked | No external flash, RRAM fully allocated. Needs an external part on config-named pins, or a repartition — decision D7 |
+
+- **ESP32 has no `od_hal_spi` implementation**, so the slot store cannot simply be switched on
+  there; the filesystem store is ESP32's only store in this plan. `DISPLAY_NEXT` therefore has
+  nothing to show on ESP32 until phase 2, although the `TIMER` trigger works from phase 0.
 - **On the XIAO nRF52840 the 2 MB NOR cannot be both a raw slot store and littlefs.** v1 leaves
   it as the slot store (it works and is hardware-exercised); converting it is decision D3.
+- **nRF54 RRAM is not a candidate for frame storage** even where space could be found: it is the
+  code and settings medium, and its write endurance is far below NOR's (to be confirmed from the
+  datasheet before D7 is decided).
 - **RAM:** littlefs ≈ 2–4 KB with 256–512 B caches, sized by per-target constants with a
   documented floor; BG22 takes none of it.
 - Config-named pins for an external part (extending `FlashConfig` `0x2B`) are specified in the
@@ -318,12 +369,14 @@ MINOR protocol change. A typical table: `TIMER 60 → DISPLAY_NEXT`, `BUTTON 1 �
 
 ### 5.6 Capacity (raw frame; compressed dithered photos land around 50–75 % of this)
 
-| Panel | Raw frame | 3.4 MB internal (ESP32 16 MB) | 2 MB NOR | 16 MB NOR |
-|---|---|---|---|---|
-| 2.6" BWRY 296×152 | 16.5 KB | ~200 | ~115 | ~950 |
-| 4.2" BW 400×300 | 15 KB | ~220 | ~125 | ~1000 |
-| 7.3" Spectra 6 800×480, 4 bpp | 192 KB | ~17 | ~9 | ~80 |
-| 13.3" Spectra 6 1200×1600, 4 bpp | 960 KB | 3 | 1–2 | ~16 |
+| Panel | Raw frame | 128 KB (ESP32 4 MB) | 1.5 MB (ESP32 8 MB) | 2 MB NOR (nRF52840) | 3.4 MB (ESP32 16 MB) | 8 MB NOR (nRF54LM20A) | 19.4 MB (ESP32 32 MB) |
+|---|---|---|---|---|---|---|---|
+| 2.6" BWRY 296×152 | 16.5 KB | ~6 | ~85 | ~115 | ~200 | ~470 | ~1100 |
+| 4.2" BW 400×300 | 15 KB | ~7 | ~95 | ~125 | ~220 | ~520 | ~1250 |
+| 7.3" Spectra 6 800×480, 4 bpp | 192 KB | 0 | ~7 | ~9 | ~17 | ~40 | ~95 |
+| 13.3" Spectra 6 1200×1600, 4 bpp | 960 KB | 0 | 1 | 1–2 | 3 | ~8 | ~19 |
+
+Counts are approximate and ignore filesystem overhead.
 
 Small panels are well served by flash. Large colour panels are the case for the SD backend.
 
@@ -349,25 +402,32 @@ plus its hardware rows in `docs/HARDWARE_VERIFICATION_CHECKLIST.md`.
 
 | Phase | Scope | Targets | Exit criteria |
 |---|---|---|---|
-| **0. Slideshow on the slot store** | `TIMER` trigger, `DISPLAY_NEXT` effect, `od_slideshow.c`, cursor, timer service in each target's action adapter | BG22, Nordic `xiao_nrf52840` | Host tests for period, skip-when-busy, wrap, empty store. On glass: 3+ slots rotate unattended for 24 h; button next/previous; idle current unchanged between slides |
+| **0a. Slot-path prerequisites** | Fix the BG22 defects in report § 8 (displayed etag set by a stored upload; pending slot display not cancelled; flash left awake). Move slot erase out of the blocking `_sync` wrappers or feed the watchdog across it. Add wire-corpus vectors and handler tests for `0x0047`–`0x004D`. File the spec corrections upstream | BG22, XIAO nRF52840 | Host tests reproduce each defect, then pass. BG22 idle current with the store mounted. Checklist's stale temperature-chatter row re-run |
+| **0b. Action runner on Nordic** | Link `APP_ACTION` and write the `od_action_app` adapter for `nordic-zephyr`, so `0x004C`/`0x004D` answer instead of NACKing | XIAO nRF52840, nRF54L15, nRF54LM20A | `ACTION_FIRE` → LED on all three boards; `DISPLAY_SLOT` on the nRF52840 |
+| **0c. Slideshow on the slot store** | `TIMER` trigger, `DISPLAY_NEXT` effect, `od_slideshow.c`, cursor, per-target timer source (§ 5.4) | BG22, XIAO nRF52840 for slides; ESP32 and nRF54 take the trigger and effect but have no store yet | Host tests for period, skip-when-busy, pending-while-running, wrap, empty store. On glass: 3+ slots rotate unattended for 24 h; button next/previous; idle current unchanged between slides. On ESP32 and nRF54: `TIMER` → LED across a sleep cycle |
 | **1. Seam and core** | `od_hal_fs.h`, `od_media.c`, container, atomic commit, RAM-FS fake with power-cut injection and "medium gone" injection, fuzz target, shared-boundary checks extended | host only | Power cut at every write index never yields a displayable corrupt file or a stuck store; ASan/UBSan clean |
-| **2. Wire family + file sink** | `od_cmd_media.c`, divert sink in `od_xfer`, `READ_IDENT` bit, corpus vectors in `tests/vectors/dispatch.json`, experimental opcodes in `od_dispatch_ops.h` until upstream assigns them | host + ESP32 on the **internal partition** | Upload → list → display → delete on an ESP32-S3, plaintext and encrypted, raw and compressed, `0x0070` and PIPE. Slideshow via `DISPLAY_NEXT` source 1 across a deep-sleep cycle |
-| **3. Nordic filesystem backend** | Zephyr `fs_*` adapter, littlefs on external NOR | A Nordic board with a NOR part to give to it | Same matrix; idle current row. Skipped, not faked, if no such board exists in the fleet |
+| **2. Wire family + file sink** | `od_cmd_media.c`, divert sink in `od_xfer`, `READ_IDENT` bit, corpus vectors in `tests/vectors/dispatch.json`, experimental opcodes in `od_dispatch_ops.h` until upstream assigns them | host + every ESP32 board, on the **internal partition** | Upload → list → display → delete on an ESP32-S3, plaintext and encrypted, raw and compressed, `0x0070` and PIPE. Slideshow via `DISPLAY_NEXT` source 1 across a deep-sleep cycle. All 11 board configs build; "full" is refused cleanly on a 4 MB board |
+| **3. nRF54LM20A filesystem backend** | Zephyr `fs_*` adapter, enable the board's `jedec,spi-nor` node, littlefs on the 8 MB part, deep power-down between uses | XIAO nRF54LM20A | Same matrix as phase 2; idle current with the part asleep |
+| **3b. nRF54L15** | Whatever D7 decides: external NOR on config pins behind the same adapter, or nothing | XIAO nRF54L15 | Blocked on D7. If no storage is fitted the board keeps `TIMER` and has no store; that is recorded, not waived |
 | **4. Host** *(external follow-up — `py-opendisplay`, not this repo)* | `media put/list/delete/show`, slideshow table builder | — | Tracked in `FOLLOWUPS.md` |
 | **5. On-device decode** *(optional, gated on D5)* | § 9 | ESP32-S3 with PSRAM only | Separate plan |
 
-Phase 0 and phases 1–2 are independent and can run in parallel. **The companion SD plan can
+Phases 0a–0c and phases 1–2 are independent and can run in parallel; within phase 0 the order
+is fixed. **The companion SD plan can
 start once phase 2 has passed on hardware.**
 
 ## 7. Files touched (expected)
 
 - New: `shared/hal/od_hal_fs.h`; `shared/core/od_media.{c,h}`, `od_cmd_media.c`,
   `od_slideshow.{c,h}`; `targets/esp32-idf/hal/od_hal_fs_esp.c`;
-  `targets/nordic-zephyr/src/od_hal_fs_zephyr.c` (phase 3); `tests/host/media_*_test.c`, an fs
-  fake, a fuzz target.
+  `targets/nordic-zephyr/src/od_hal_fs_zephyr.c` (phase 3) and an `od_action_app` adapter for
+  Nordic (phase 0b); `tests/host/media_*_test.c`, an fs fake, a fuzz target; corpus vectors and
+  handler tests for the existing `0x0047`–`0x004D` family (phase 0a).
 - Changed: `shared/sources.cmake` (tier `APP_MEDIA`, never globbed), `od_caps.h`,
   `od_dispatch_ops.h`, `od_action.c` (+ each target's `od_action_app` adapter for the timer),
   `od_xfer.c` / `od_xfer_app.h` (third sink), ESP32 partition CSVs and board fragments,
+  `targets/nordic-zephyr/zephyr/CMakeLists.txt` and the nRF54LM20A board files, BG22's
+  `opendisplay_display.cpp` / `opendisplay_ble.c` (phase 0a fixes),
   `tools/check.sh` (boundary patterns for `lfs.h`, `esp_vfs*`, `zephyr/fs/*`).
 - Docs: `SHARED_API_DESIGN.md` (the new seam), `DIVERGENCE_MATRIX.md` (media store vs slot
   store), `HARDWARE_VERIFICATION_CHECKLIST.md` rows, `FOLLOWUPS.md` (upstream protocol and host
@@ -384,6 +444,10 @@ start once phase 2 has passed on hardware.**
 | Two stores with two wire families confuse hosts | `READ_IDENT` bit + shared DIGEST definition now; fold the slot store behind `MEDIA_*` later (R9) |
 | Timer drift across deep sleep | Acceptable for slideshows; state the tolerance instead of chasing it |
 | Protocol additions stall upstream | Ship behind experimental opcodes with the capability off by default, as the `0x0047` family did |
+| Phase 0b touches all three Nordic boards for a feature only one can show slides with | The runner is small and already host-tested; its hardware rows are LED-level on the nRF54 boards |
+| nRF54L15 ends up with no store | Stated as a blocked row (phase 3b) with a decision attached, not hidden |
+| 4 MB ESP32 boards advertise a store too small to be useful | `CMD_MEDIA_INFO` reports real capacity; the host refuses up front; D8 decides whether to repartition |
+| BG22 phase 0a fixes change shipped behaviour (etag, flash sleep) | Each is a defect against the documented contract; record in `DIVERGENCE_MATRIX.md` and re-run the BG22 slot rows |
 | The seam bakes in "storage is always there" and the SD plan has to reopen it | "Medium gone" is in the seam's error enum and in the phase 1 fake from the start |
 
 ## 9. Reserved shape for on-device decode (not planned for delivery)
@@ -407,10 +471,14 @@ and fuzzing for both decoders. Estimated at more work than phases 0–2 together
 
 | # | Question | Recommendation |
 |---|---|---|
-| D0 | Which `opendisplay-protocol` branch is canonical? Upstream `main` lacks everything from 2.4 on | Settle before phase 0 — both new enum values depend on it |
+| D0 | Which `opendisplay-protocol` branch is canonical? Upstream `main` lacks everything from 2.4 on | Settle before phase 0c — both new enum values depend on it |
 | D1 | Stored format | A (panel-ready stream), compressed as received |
 | D2 | Slideshow lives in the action table (`TIMER` + `DISPLAY_NEXT`) or in a dedicated config packet? | Action table |
 | D3 | XIAO nRF52840's 2 MB NOR: keep as raw slots, or convert to littlefs? | Keep slots in v1 |
 | D4 | First filesystem backend: ESP32 internal partition? | Yes — it needs no new hardware |
 | D5 | On-device JPEG/PNG? | No for now |
 | D6 | Does a panel change wipe the file store (as it wipes the slot store)? | No — mark foreign files, never show them |
+| D7 | nRF54L15 has nowhere to store frames. Fit an external NOR on config-named pins, repartition RRAM, or leave it without a store? | External NOR if the board is meant to run slideshows; otherwise leave it. Not RRAM |
+| D8 | 4 MB ESP32 boards have 128 KB. Accept, or shrink the OTA slots to grow it? | Accept in v1; repartitioning shipped units is a migration of its own |
+| D9 | BG22 with a `TIMER` entry: forbid EM4, or keep the cursor in retained/NVM storage across it? | Forbid EM4 while a `TIMER` entry is enabled |
+| D10 | Should ESP32 also get the slot store (needs an `od_hal_spi` implementation and an external NOR)? | No — the filesystem store covers ESP32 |
