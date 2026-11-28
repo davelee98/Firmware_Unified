@@ -485,7 +485,7 @@ unseen for days and the streaks look like a fault.
   slot store, appended to `CMD_ACTION_INFO`), so a host can tell what a device is showing
   without a camera.
 - Exercisable without the physical trigger: a `HOST` entry with one of these effects, fired by
-  `CMD_ACTION_FIRE` (`0x004D`). No new host command is needed for next / previous / random.
+  `CMD_ACTION_FIRE` (`0x004D`). No new host command is needed for next / previous / shuffle.
 
 **Typical tables**
 
