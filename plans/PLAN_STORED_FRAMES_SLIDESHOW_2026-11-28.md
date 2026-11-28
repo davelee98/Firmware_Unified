@@ -14,7 +14,8 @@ the device through the OpenDisplay API and kept on storage the boards already ha
 
 **Recommendation in one paragraph:** store the **panel-ready byte stream** (option A below) in a
 small self-describing container, written through a new `od_hal_fs` seam, and run the slideshow
-from the **action table** with one new trigger (`TIMER`) and one new effect (`DISPLAY_NEXT`).
+from the **action table** with two new triggers (`WAKE` for targets that deep-sleep, `TIMER` for
+those that stay awake) and one new effect (`DISPLAY_NEXT`).
 Ship the slideshow first on the slot store that already exists (phase 0, no filesystem at all),
 then add the filesystem store on ESP32's internal flash partition and on the nRF54LM20A's
 onboard NOR. **Target scope is BG22, nRF52840, both nRF54 boards and every ESP32 board**; § 5.5
@@ -301,9 +302,51 @@ the next "device does X by itself" request costs an enum value, not a struct.
   `arg1` = source, 0 slot store, 1 media store. Skips entries that are not displayable; silently
   does nothing on an empty store (as `DISPLAY_SLOT` does when its request would NACK).
 
-Readers that do not know either value already count the entry as inactive, so the addition is a
-MINOR protocol change. A typical table: `TIMER 60 → DISPLAY_NEXT`, `BUTTON 1 → DISPLAY_NEXT`,
-`BUTTON 2 → DISPLAY_NEXT previous`.
+- **`OD_ACTION_TRIG_WAKE` = 9: rotate on wake.** Fires once each time the device comes out of
+  deep sleep. `trigger_arg` low byte = wake-reason mask (bit0 timer, bit1 button, bit2 other;
+  0 = any); high byte = divider N, fire on every Nth matching wake (0 and 1 = every wake).
+
+Readers that do not know these values already count the entry as inactive, so the addition is a
+MINOR protocol change.
+
+#### Two ways to drive a rotation
+
+| | **Rotate on wake** (`WAKE → DISPLAY_NEXT`) | **Rotate on a timer** (`TIMER → DISPLAY_NEXT`) |
+|---|---|---|
+| For | Targets that deep-sleep: ESP32 on battery, BG22 in EM4 | Targets that idle awake: nRF52840, nRF54; ESP32 on mains |
+| Interval | The device's existing sleep period (`deep_sleep_time_seconds`), times the divider | Its own period, independent of sleep |
+| Extra wakes | **None** — it rides the wake the device already makes to advertise | One per slide, unless it happens to line up with a sleep wake |
+| Firmware needed | A wake-reason event and a cursor that survives sleep. No timekeeping, no "sleep until next slide" arithmetic | A per-target timer source and next-due bookkeeping (table below) |
+| Button | A button wake can be in the mask, so "press to wake" is also "press for next slide" | Needs a separate `BUTTON_PRESS` entry |
+| Weakness | Interval is only as fine as the sleep period; a device that never sleeps never rotates | More moving parts; fights the sleep policy on deep-sleeping targets |
+
+**Rotate on wake is the default for deep-sleeping targets and is built first there**; `TIMER`
+is the mechanism for always-on targets and for an interval that must differ from the sleep
+period. Both can be in one table. Typical tables:
+
+- Battery ESP32: `WAKE (timer, every wake) → DISPLAY_NEXT`, `WAKE (button) → DISPLAY_NEXT`.
+- Sleep every 15 min, rotate hourly: `WAKE (timer, N = 4) → DISPLAY_NEXT`.
+- nRF52840: `TIMER 60 → DISPLAY_NEXT`, `BUTTON 1 → DISPLAY_NEXT`, `BUTTON 2 → DISPLAY_NEXT previous`.
+
+Rules specific to rotate on wake:
+
+- **`WAKE` is not `BOOT`.** A cold boot or reset fires `BOOT` only; a deep-sleep wake fires
+  `WAKE` only. ESP32 already skips `BOOT` on a deep-sleep wake. BG22 today fires `BOOT` on an
+  EM4 wake because that wake is a reset; it must tell the two apart from the reset cause so a
+  table behaves the same on both targets.
+- **The cursor and the divider count must survive the sleep.** ESP32: RTC memory, which the
+  target already uses. BG22: EM4 keeps no ordinary RAM, so they go in EM4-retained backup
+  storage (to be confirmed for this part) or NVM3; without that, rotate on wake on BG22 would
+  show the first slide forever.
+- **The slide is drawn early in the wake**, in parallel with the normal advertising window, so
+  the refresh does not lengthen the time awake beyond what the panel needs. The device does not
+  go back to sleep until the refresh has finished.
+- **A host that connects during the wake wins**: if an upload starts before the slide is drawn,
+  the slide is skipped for this wake and the cursor does not advance.
+- **First boot shows the first slide** only if the table also has a `BOOT → DISPLAY_NEXT first`
+  entry; rotate on wake by itself changes nothing until the first sleep ends.
+- A target that never deep-sleeps loads a `WAKE` entry as inactive, visible in
+  `CMD_ACTION_INFO`.
 
 - **Order** in v1 is ascending id; the host controls it by choosing ids. An explicit playlist
   with per-slide durations is a later addition (a `/od/playlist.bin` of ids), not needed to ship.
@@ -318,7 +361,7 @@ MINOR protocol change. A typical table: `TIMER 60 → DISPLAY_NEXT`, `BUTTON 1 �
   | Target | Sleep between slides | Timer source | Note |
   |---|---|---|---|
   | ESP32 | timer deep sleep | `esp_sleep` timer wake; sleep for `min(deep_sleep_time_seconds, time to next slide)` | The wake reason must reach the runner as `TIMER`. `BOOT` is already skipped on a deep-sleep wake |
-  | BG22 | EM2 | `sl_sleeptimer` | An EM4 wake is a reset that re-fires `BOOT` and loses the cursor; a device with a `TIMER` entry must not enter EM4, or must be given a retained cursor — decision D9 |
+  | BG22 | EM2 | `sl_sleeptimer` | `TIMER` does not run through EM4; a BG22 that uses EM4 rotates on wake instead |
   | nRF52840, nRF54 | system-on idle | kernel timer (RTC / GRTC) | RAM is retained, so cursor and phase survive |
 
   A slide wake still opens the normal advertising window so a host can reach the device; it
@@ -404,9 +447,9 @@ plus its hardware rows in `docs/HARDWARE_VERIFICATION_CHECKLIST.md`.
 |---|---|---|---|
 | **0a. Slot-path prerequisites** | Fix the BG22 defects in report § 8 (displayed etag set by a stored upload; pending slot display not cancelled; flash left awake). Move slot erase out of the blocking `_sync` wrappers or feed the watchdog across it. Add wire-corpus vectors and handler tests for `0x0047`–`0x004D`. File the spec corrections upstream | BG22, XIAO nRF52840 | Host tests reproduce each defect, then pass. BG22 idle current with the store mounted. Checklist's stale temperature-chatter row re-run |
 | **0b. Action runner on Nordic** | Link `APP_ACTION` and write the `od_action_app` adapter for `nordic-zephyr`, so `0x004C`/`0x004D` answer instead of NACKing | XIAO nRF52840, nRF54L15, nRF54LM20A | `ACTION_FIRE` → LED on all three boards; `DISPLAY_SLOT` on the nRF52840 |
-| **0c. Slideshow on the slot store** | `TIMER` trigger, `DISPLAY_NEXT` effect, `od_slideshow.c`, cursor, per-target timer source (§ 5.4) | BG22, XIAO nRF52840 for slides; ESP32 and nRF54 take the trigger and effect but have no store yet | Host tests for period, skip-when-busy, pending-while-running, wrap, empty store. On glass: 3+ slots rotate unattended for 24 h; button next/previous; idle current unchanged between slides. On ESP32 and nRF54: `TIMER` → LED across a sleep cycle |
+| **0c. Slideshow on the slot store** | `DISPLAY_NEXT` effect, `od_slideshow.c`, sleep-surviving cursor; `WAKE` trigger on the deep-sleeping targets (ESP32, BG22) and `TIMER` with its per-target source on the others (§ 5.4) | BG22, XIAO nRF52840 for slides; ESP32 and nRF54 take the trigger and effect but have no store yet | Host tests for period, skip-when-busy, pending-while-running, wrap, empty store. On glass: 3+ slots rotate unattended for 24 h; button next/previous; idle current unchanged between slides. Rotate on wake on BG22 through EM4 with the cursor intact. On ESP32: `WAKE` → LED on timer and button wakes, `BOOT` not fired by them. On nRF54: `TIMER` → LED |
 | **1. Seam and core** | `od_hal_fs.h`, `od_media.c`, container, atomic commit, RAM-FS fake with power-cut injection and "medium gone" injection, fuzz target, shared-boundary checks extended | host only | Power cut at every write index never yields a displayable corrupt file or a stuck store; ASan/UBSan clean |
-| **2. Wire family + file sink** | `od_cmd_media.c`, divert sink in `od_xfer`, `READ_IDENT` bit, corpus vectors in `tests/vectors/dispatch.json`, experimental opcodes in `od_dispatch_ops.h` until upstream assigns them | host + every ESP32 board, on the **internal partition** | Upload → list → display → delete on an ESP32-S3, plaintext and encrypted, raw and compressed, `0x0070` and PIPE. Slideshow via `DISPLAY_NEXT` source 1 across a deep-sleep cycle. All 11 board configs build; "full" is refused cleanly on a 4 MB board |
+| **2. Wire family + file sink** | `od_cmd_media.c`, divert sink in `od_xfer`, `READ_IDENT` bit, corpus vectors in `tests/vectors/dispatch.json`, experimental opcodes in `od_dispatch_ops.h` until upstream assigns them | host + every ESP32 board, on the **internal partition** | Upload → list → display → delete on an ESP32-S3, plaintext and encrypted, raw and compressed, `0x0070` and PIPE. Rotate on wake (`WAKE → DISPLAY_NEXT` source 1) over at least 20 consecutive deep-sleep cycles, with divider and button wake; wake time and energy per slide measured. All 11 board configs build; "full" is refused cleanly on a 4 MB board |
 | **3. nRF54LM20A filesystem backend** | Zephyr `fs_*` adapter, enable the board's `jedec,spi-nor` node, littlefs on the 8 MB part, deep power-down between uses | XIAO nRF54LM20A | Same matrix as phase 2; idle current with the part asleep |
 | **3b. nRF54L15** | Whatever D7 decides: external NOR on config pins behind the same adapter, or nothing | XIAO nRF54L15 | Blocked on D7. If no storage is fitted the board keeps `TIMER` and has no store; that is recorded, not waived |
 | **4. Host** *(external follow-up — `py-opendisplay`, not this repo)* | `media put/list/delete/show`, slideshow table builder | — | Tracked in `FOLLOWUPS.md` |
@@ -473,12 +516,13 @@ and fuzzing for both decoders. Estimated at more work than phases 0–2 together
 |---|---|---|
 | D0 | Which `opendisplay-protocol` branch is canonical? Upstream `main` lacks everything from 2.4 on | Settle before phase 0c — both new enum values depend on it |
 | D1 | Stored format | A (panel-ready stream), compressed as received |
-| D2 | Slideshow lives in the action table (`TIMER` + `DISPLAY_NEXT`) or in a dedicated config packet? | Action table |
+| D2 | Slideshow lives in the action table (`WAKE` / `TIMER` + `DISPLAY_NEXT`) or in a dedicated config packet? | Action table |
+| D2a | On deep-sleeping targets, is rotate on wake the default and `TIMER` the exception? | Yes |
 | D3 | XIAO nRF52840's 2 MB NOR: keep as raw slots, or convert to littlefs? | Keep slots in v1 |
 | D4 | First filesystem backend: ESP32 internal partition? | Yes — it needs no new hardware |
 | D5 | On-device JPEG/PNG? | No for now |
 | D6 | Does a panel change wipe the file store (as it wipes the slot store)? | No — mark foreign files, never show them |
 | D7 | nRF54L15 has nowhere to store frames. Fit an external NOR on config-named pins, repartition RRAM, or leave it without a store? | External NOR if the board is meant to run slideshows; otherwise leave it. Not RRAM |
 | D8 | 4 MB ESP32 boards have 128 KB. Accept, or shrink the OTA slots to grow it? | Accept in v1; repartitioning shipped units is a migration of its own |
-| D9 | BG22 with a `TIMER` entry: forbid EM4, or keep the cursor in retained/NVM storage across it? | Forbid EM4 while a `TIMER` entry is enabled |
+| D9 | BG22 through EM4: where does the rotate-on-wake cursor live — EM4-retained backup storage or NVM3? | Retained storage if the part has it (no flash wear); NVM3 otherwise |
 | D10 | Should ESP32 also get the slot store (needs an `od_hal_spi` implementation and an external NOR)? | No — the filesystem store covers ESP32 |
