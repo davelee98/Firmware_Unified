@@ -449,6 +449,8 @@ Plain random was rejected: over 20 images it needs about 72 picks on average to 
 and repeats some three or four times first — on a display that changes hourly, an image can go
 unseen for days and the streaks look like a fault.
 
+- **Implemented** as `shared/core/od_shuffle.h` (header-only, caller-owned mask, random value
+  passed in) with `tests/host/shuffle_test.c`. Nothing calls it yet.
 - **State is a "shown this round" bitmask**, one bit per image, beside the cursor. No order is
   stored: each step picks uniformly among playable images whose bit is clear, sets the bit and
   moves the cursor there. When no playable image has a clear bit, the mask is cleared and a new

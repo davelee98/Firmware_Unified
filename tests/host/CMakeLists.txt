@@ -156,6 +156,13 @@ add_executable(od_span_test span_test.c)
 target_link_libraries(od_span_test od_shared)
 add_test(NAME span COMMAND od_span_test)
 
+# shuffle: od_shuffle.h, the bitmask shuffle over image indices. Header-only like od_span, so it
+# is compiled here or nowhere. Checked across hundreds of random streams, because "every image
+# once per round" can hold for one seed and fail for the next.
+add_executable(od_shuffle_test shuffle_test.c)
+target_link_libraries(od_shuffle_test od_shared)
+add_test(NAME shuffle COMMAND od_shuffle_test)
+
 # health: od_health's verdicts (docs/BG22_RAM_BUDGET.md section 4). The shipped default (escape
 # pattern off) links od_shared; the opt-in pattern is compiled into a second executable directly.
 add_executable(od_health_test health_test.c)
