@@ -296,17 +296,109 @@ Deliberate choices:
 Extend the action table rather than add a slideshow config packet — the table exists so that
 the next "device does X by itself" request costs an enum value, not a struct.
 
-- **`OD_ACTION_TRIG_TIMER` = 8.** `trigger_arg` = period in minutes, 1..65535 (≈ 45 days); 0 is
-  inactive. Fires on the period boundary whether the device was awake or woke for it.
+- **Triggers:** two new ones for time and wake, one for a double press, and the existing
+  remote and button triggers tightened up — "Triggers" below.
 - **Three image effects** — `DISPLAY_NEXT` = 5, `DISPLAY_PREV` = 6, `DISPLAY_RANDOM` = 7 —
-  specified under "Image actions" below.
+  "Image actions" below.
 
-- **`OD_ACTION_TRIG_WAKE` = 9: rotate on wake.** Fires once each time the device comes out of
-  deep sleep. `trigger_arg` low byte = wake-reason mask (bit0 timer, bit1 button, bit2 other;
-  0 = any); high byte = divider N, fire on every Nth matching wake (0 and 1 = every wake).
-
-Readers that do not know these values already count the entry as inactive, so the addition is a
+Readers that do not know a new value already count the entry as inactive, so every addition is a
 MINOR protocol change.
+
+#### Triggers
+
+The device-local trigger set. Any trigger can start any effect sequence.
+
+| Trigger | Value | Status | Fires when | `trigger_arg` (16 bits) |
+|---|---|---|---|---|
+| **Time** — `OD_ACTION_TRIG_TIMER` | 8 | new | A period elapses | Period in minutes, 1..65535 (≈ 45 days). 0 = inactive |
+| **Wake** — `OD_ACTION_TRIG_WAKE` | 9 | new | The device comes out of deep sleep | Low byte = wake-reason mask (bit0 timer, bit1 button, bit2 other; 0 = any). High byte = divider N: every Nth matching wake (0, 1 = every wake) |
+| **Remote** — `OD_ACTION_TRIG_HOST` | 5 | exists | A host sends `CMD_ACTION_FIRE` (`0x004D`) | Remote id 1..253 to match; 0 = any id |
+| **Button press** — `OD_ACTION_TRIG_BUTTON_PRESS` | 2 | exists | A button is pressed once | Button bit `1 << button_id`; 0 = any button |
+| **Button double press** — `OD_ACTION_TRIG_BUTTON_DOUBLE` | 10 | new | The same button is pressed twice within the window | Low byte = button bit, 0 = any. High byte = window in centiseconds; 0 = default 40 (400 ms) |
+
+Unchanged and not part of this proposal: `BOOT`, `NFC_FIELD`, `TEMP_ENTER`, `TEMP_EXIT`.
+`BUTTON_LONG` (3) stays reserved — a long press already means power-off on latched boards.
+
+**Time**
+
+- Periodic, phase-locked: the next firing is one period after the previous *due* time, not
+  after the previous sequence finished, so a 20-second refresh does not stretch a 60-minute
+  period to 60 minutes 20 seconds.
+- Phase starts when the table is loaded (boot or config write). There is no wall clock on these
+  devices, so "at 08:00" is not expressible; that needs a host.
+- If the device was busy or asleep through one or more periods, it fires **once** when it can
+  and realigns. Missed periods are not replayed.
+- At most 4 enabled `TIMER` entries; more load as inactive. Each keeps its own period.
+- Minutes, not seconds: a refresh takes 15–30 s, and a table must be judgeable by inspection.
+- How each target keeps the time across its sleep mode is in the table further down.
+
+**Wake**
+
+- Fires once per wake from deep sleep, never on a cold boot or reset (`BOOT` covers those).
+  The two are mutually exclusive on every target.
+- The divider counts matching wakes and survives sleep alongside the image cursor.
+- Loads as inactive on a target that never deep-sleeps.
+- Full rules under "Two ways to drive a rotation" below.
+
+**Remote**
+
+- "Remote" means a connected, authenticated host firing `CMD_ACTION_FIRE` with a one-byte id.
+  The id is the table's own numbering — in effect up to 253 remote buttons. A phone app, a home
+  automation rule or a script can each be given an id.
+- Already implemented on BG22 and ESP32; arrives on Nordic with phase 0b.
+- Two fixes to today's behaviour: the ACK still means "recorded", but a remote trigger that
+  arrives while a sequence is running is **held, not dropped** (pending rules below); and ids
+  254 and 255 are refused at load, because their ACK frames collide with the session gate's
+  refusal frames (protocol header, `0x004D` `@collision`).
+- A remote trigger with no connection — a broadcast, an IR or sub-GHz remote — is out of scope.
+  A physical remote is a button.
+
+**Button press and double press**
+
+- One shared gesture classifier in `shared/core` takes raw press edges with timestamps from
+  each target and emits `PRESS` or `DOUBLE`. Targets keep their own debounce and pin handling.
+- **A single press is only delayed where it has to be.** If no enabled `BUTTON_DOUBLE` entry
+  matches a button, its press fires at once, exactly as today. If one does, the press is held
+  for that entry's window: a second press inside it fires `DOUBLE` and no `PRESS`; otherwise
+  `PRESS` fires when the window closes. So a table without double-press entries has no added
+  latency, and one with them costs up to 400 ms on those buttons only.
+- A double press never also fires a single press. A third press inside the window starts a new
+  gesture.
+- Both presses must be on the same button. Chords (two buttons at once) are not a gesture.
+- `BUTTON_PRESS` matching: the code matches by mask and the protocol text says equality
+  (report § 8). This proposal fixes it as **one button per entry, or 0 for any**, and corrects
+  whichever side disagrees.
+- **Across a deep-sleep wake only a single press can be recognised.** The press that wakes the
+  device is delivered as one `BUTTON_PRESS` (ESP32 already synthesises this click); the device
+  is not running to time a second one. A table that needs double press on a sleeping device
+  should not rely on it for the first gesture after a wake.
+- **A button wake fires one trigger, not two.** If an enabled `BUTTON_PRESS` entry matches the
+  waking button, that entry runs and `WAKE (button)` is not raised; otherwise `WAKE (button)`
+  is. Without this rule a table holding both would advance two images on one press.
+
+**When triggers collide**
+
+Today a trigger that arrives while a sequence is running is dropped, and one pending trigger
+replaces another. For this set that is replaced by:
+
+- One pending flag per trigger class, so nothing is silently lost to an LED sequence or to a
+  20-second refresh.
+- Served when the runner goes idle, in this order: button, remote, wake, time — a person
+  waiting beats a schedule.
+- Coalesced within a class: three button presses during one refresh are one pending press;
+  two elapsed periods are one firing.
+- Still only the first enabled matching entry runs per trigger, as now.
+
+**Where each trigger works**
+
+| Target | Time | Wake | Remote | Button / double |
+|---|---|---|---|---|
+| ESP32 | yes | yes (timer deep sleep, button wake) | yes | yes; single only on the waking press |
+| BG22 | yes, in EM2 | yes (EM4) | yes | yes; single only on the waking press |
+| nRF52840, nRF54 | yes | inactive — these idle awake | after phase 0b | after phase 0b, on boards with buttons configured |
+
+`CMD_ACTION_INFO` already reports active / inactive counts and the last trigger; it gains a
+per-class pending and dropped count so a table can be debugged without a camera.
 
 #### Image actions
 
@@ -434,8 +526,6 @@ Rules specific to rotate on wake:
 
   A slide wake still opens the normal advertising window so a host can reach the device; it
   does not extend `min_wake_time_seconds`.
-- **A trigger that arrives while a sequence runs is dropped today.** A `TIMER` event must not be
-  lost to an LED sequence: it stays pending until the runner is idle.
 - **Refresh hygiene:** slides are full refreshes. If a later revision lets a slide use a fast
   drive mode, the runner forces a stock full refresh every N slides, as OpenEPaperLink does.
 - **Later option:** a radio-off slideshow mode (no advertising between slides) for maximum
@@ -515,7 +605,7 @@ plus its hardware rows in `docs/HARDWARE_VERIFICATION_CHECKLIST.md`.
 |---|---|---|---|
 | **0a. Slot-path prerequisites** | Fix the BG22 defects in report § 8 (displayed etag set by a stored upload; pending slot display not cancelled; flash left awake). Move slot erase out of the blocking `_sync` wrappers or feed the watchdog across it. Add wire-corpus vectors and handler tests for `0x0047`–`0x004D`. File the spec corrections upstream | BG22, XIAO nRF52840 | Host tests reproduce each defect, then pass. BG22 idle current with the store mounted. Checklist's stale temperature-chatter row re-run |
 | **0b. Action runner on Nordic** | Link `APP_ACTION` and write the `od_action_app` adapter for `nordic-zephyr`, so `0x004C`/`0x004D` answer instead of NACKing | XIAO nRF52840, nRF54L15, nRF54LM20A | `ACTION_FIRE` → LED on all three boards; `DISPLAY_SLOT` on the nRF52840 |
-| **0c. Slideshow on the slot store** | `DISPLAY_NEXT` / `DISPLAY_PREV` / `DISPLAY_RANDOM` effects, `od_slideshow.c`, sleep-surviving cursor; `WAKE` trigger on the deep-sleeping targets (ESP32, BG22) and `TIMER` with its per-target source on the others (§ 5.4) | BG22, XIAO nRF52840 for slides; ESP32 and nRF54 take the trigger and effect but have no store yet | Host tests for every row of the image-action rules table (wrap both ways, empty set, single image, deleted cursor image, host display moves the cursor, live upload does not), random never repeating the current image, period, skip-when-busy, pending-while-running. On glass: 3+ slots rotate unattended for 24 h; button next/previous; idle current unchanged between slides. Rotate on wake on BG22 through EM4 with the cursor intact. On ESP32: `WAKE` → LED on timer and button wakes, `BOOT` not fired by them. On nRF54: `TIMER` → LED |
+| **0c. Slideshow on the slot store** | `DISPLAY_NEXT` / `DISPLAY_PREV` / `DISPLAY_RANDOM` effects, `od_slideshow.c`, sleep-surviving cursor; the trigger set of § 5.4: `WAKE` on the deep-sleeping targets (ESP32, BG22), `TIMER` with its per-target source, `BUTTON_DOUBLE` with the shared gesture classifier, and the per-class pending rules | BG22, XIAO nRF52840 for slides; ESP32 and nRF54 take the trigger and effect but have no store yet | Host tests for the trigger rules (timer phase lock and missed periods, wake divider, double-press window with and without a `DOUBLE` entry, one trigger per button wake, pending order and coalescing) and for every row of the image-action rules table (wrap both ways, empty set, single image, deleted cursor image, host display moves the cursor, live upload does not), random never repeating the current image, period, skip-when-busy, pending-while-running. On glass: 3+ slots rotate unattended for 24 h; button next/previous; idle current unchanged between slides. Rotate on wake on BG22 through EM4 with the cursor intact. On ESP32: `WAKE` → LED on timer and button wakes, `BOOT` not fired by them. On nRF54: `TIMER` → LED |
 | **1. Seam and core** | `od_hal_fs.h`, `od_media.c`, container, atomic commit, RAM-FS fake with power-cut injection and "medium gone" injection, fuzz target, shared-boundary checks extended | host only | Power cut at every write index never yields a displayable corrupt file or a stuck store; ASan/UBSan clean |
 | **2. Wire family + file sink** | `od_cmd_media.c`, divert sink in `od_xfer`, `READ_IDENT` bit, corpus vectors in `tests/vectors/dispatch.json`, experimental opcodes in `od_dispatch_ops.h` until upstream assigns them | host + every ESP32 board, on the **internal partition** | Upload → list → display → delete on an ESP32-S3, plaintext and encrypted, raw and compressed, `0x0070` and PIPE. Rotate on wake (`WAKE → DISPLAY_NEXT` source 1) over at least 20 consecutive deep-sleep cycles, with divider and button wake; wake time and energy per slide measured. All 11 board configs build; "full" is refused cleanly on a 4 MB board |
 | **3. nRF54LM20A filesystem backend** | Zephyr `fs_*` adapter, enable the board's `jedec,spi-nor` node, littlefs on the 8 MB part, deep power-down between uses | XIAO nRF54LM20A | Same matrix as phase 2; idle current with the part asleep |
