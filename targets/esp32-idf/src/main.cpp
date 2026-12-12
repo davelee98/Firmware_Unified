@@ -326,6 +326,7 @@ void setup() {
     }
     if (is_deep_sleep_wake) { od_log_info("[wake] >> initTouchInput"); od_log_flush(); }
     initTouchInput();
+    displayReloadStore();
     if (is_deep_sleep_wake) {
         // Arm the awake window LAST so buttons/GT911 bring-up doesn't shrink the
         // host's connection window. Without this, loop() falls into the idle
@@ -914,7 +915,8 @@ static bool platformLoopPrologue() {
         uint32_t idle_duration = od_hal_uptime_ms() - lastActivityMs;
         // On a button wake the min-wake hold keeps this window open past the
         // quiet timeout; idleDelay(50) below services buttons/touch throughout.
-        if (idle_duration >= advertising_timeout_ms && !minWakeHoldActive() && !od_smp_upload_held()) {
+        if (idle_duration >= advertising_timeout_ms && !minWakeHoldActive() &&
+            !od_smp_upload_held() && !od_action_busy()) {
             uint32_t advertisingElapsedMs = od_hal_uptime_ms() - advertising_start_time;
             od_log_info("BLE advertising timeout (idle %u ms of %u ms window) - no connection, returning to deep sleep",
                         (unsigned)idle_duration, (unsigned)advertisingElapsedMs);
@@ -990,6 +992,7 @@ void loop() {
         (void)od_action_service(od_hal_uptime_ms());   // at most one step; every step yields
     }
     epdSessionTick();   // od_hal_uptime_ms()-poll: power the panel down screen_timeout_seconds after last release
+    displayServicePendingSlot();
     displayServiceDeferredBoot();   // boot screen owed by a config write that brought drive packets
     buzzerService();
     lowBatteryTick(epdRefreshInProgress);
@@ -1122,6 +1125,7 @@ void loop() {
     // docs/PLAN_WORK_GATE_TRANSFER_TERMS_2026-07-29.md.
     const bool workInFlight = od_rxq_pending() || od_txq_depth() > 0u ||
                               od_config_read_active() ||
+                              od_action_busy() ||
                               ble.isConnected() ||
                               ble.eventPending() ||
                               s_advertisingRestartPending ||
@@ -1225,6 +1229,10 @@ void enterDeepSleep(bool force, uint32_t overrideSleepSeconds) {
     // awake with the radio dark. force (host 0x0053) bypasses the hold.
     if (!force && minWakeHoldActive()) {
         od_log_debug("Skipping deep sleep - minimum wake window active");
+        return;
+    }
+    if (!force && od_action_busy()) {
+        od_log_debug("Skipping deep sleep - action work pending");
         return;
     }
     // Claim mode stays awake; otherwise an armed power-cycle count ends here (SECURITY_V2 7.2).

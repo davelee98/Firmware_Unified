@@ -10,8 +10,10 @@
 #include "od_epd_shim.h"
 #include "od_epd.h"
 #include "od_cmd_flash.h"
-#include "od_imgstore.h"
+#include "od_store.h"
 #include "od_boot_payload.h"
+#include "od_action.h"
+#include "od_action_app.h"
 #include "od_claim_mode.h"
 #include "od_sec2_app.h"
 #include "od_claim_app.h"
@@ -36,29 +38,25 @@
 static bool s_boot_applied;
 static uint8_t s_decompression_chunk[OPENDISPLAY_DECOMPRESSION_CHUNK_SIZE];
 
-enum XferAppMode {
+enum XferAppMode : uint8_t {
   XFER_APP_IDLE = 0,
   XFER_APP_FULL,
+  XFER_APP_STORE,
   /* Same byte stream as FULL, but the panel is already up at a named mode and the stream
    * carries several frames. Kept distinct so the pass advance cannot fire on a 0x0070. */
   XFER_APP_DRIVE,
 };
 
 struct XferAppHardwareState {
-  XferAppMode mode;
   od_color_geometry_t geometry;
-  uint32_t plane_size;
-  uint8_t current_plane;
-  bool panel_up;
   /* Multi-pass drive state, all zero on the ordinary 0x0070 path. `frame_bytes` is 0 for a
    * single-pass transfer, which is what makes the pass-advance check below inert there. */
   uint32_t frame_bytes;
+  XferAppMode mode;
+  uint8_t current_plane;
+  bool panel_up;
   uint8_t drive_passes;
   uint8_t drive_pass;
-  uint8_t drive_mode;
-  /* Set when CMD_FLASH_PRELOAD armed this upload: bytes go to a flash slot and the panel is
-   * never touched, so there is no refresh and no 20-second wait. */
-  bool to_flash;
 };
 
 static XferAppHardwareState s_xfer_app;
@@ -760,10 +758,9 @@ extern "C" void opendisplay_display_abort(void)
   if (s_spi_raw_open) {
     opendisplay_display_spi_raw_close();
   }
-  if (s_xfer_app.to_flash) {
-    od_imgstore_abort();
+  if (s_xfer_app.mode == XFER_APP_STORE) {
+    od_store_abort();
   }
-  od_cmd_flash_clear_arm();
   if (s_xfer_app.panel_up) {
     od_epd_shim_sleep();
   }
@@ -780,11 +777,11 @@ static bool xfer_app_write_full(uint32_t stream_offset, od_span_t data)
     return false;
   }
 
-  if (s_xfer_app.to_flash) {
+  if (s_xfer_app.mode == XFER_APP_STORE) {
     /* Sequential by construction: od_imgstore streams and keeps no buffer, so it cannot
      * honour an out-of-order chunk. The transfer layer delivers in order; refusing a gap is
      * better than programming one image's bytes at another's offset. */
-    return od_imgstore_write(data.p, (uint32_t)data.n);
+    return od_store_write(data.p, (uint32_t)data.n);
   }
 
   while (off < data.n) {
@@ -792,14 +789,14 @@ static bool xfer_app_write_full(uint32_t stream_offset, od_span_t data)
     uint32_t chunk = (uint32_t)data.n - off;
 
     if (s_xfer_app.geometry.layout == OD_COLOR_LAYOUT_CONTROLLER_PLANES) {
-      const uint8_t plane = logical < s_xfer_app.plane_size ? 0u : 1u;
-      const uint32_t plane_end = plane == 0u ? s_xfer_app.plane_size
+      const uint8_t plane = logical < s_xfer_app.geometry.part_bytes[0] ? 0u : 1u;
+      const uint32_t plane_end = plane == 0u ? s_xfer_app.geometry.part_bytes[0]
                                              : s_xfer_app.geometry.total_bytes;
       if (s_xfer_app.current_plane != plane) {
         /* The drive sequence decides where the second plane goes, so this is "advance to the
          * next image marker" rather than "address plane 1". A sequence declaring only one
          * refuses, instead of silently writing both planes into the same place. */
-        if ((logical != 0u && logical != s_xfer_app.plane_size)
+        if ((logical != 0u && logical != s_xfer_app.geometry.part_bytes[0])
             || !od_epd_shim_next_plane()) {
           return false;
         }
@@ -865,6 +862,8 @@ bool opendisplay_display_drive_adopt(const od_color_geometry_t *geometry, uint8_
 {
   uint64_t total;
 
+  (void)mode;
+
   if (geometry == nullptr || geometry->total_bytes == 0u || passes == 0u) {
     return false;
   }
@@ -896,10 +895,7 @@ bool opendisplay_display_drive_adopt(const od_color_geometry_t *geometry, uint8_
   s_xfer_app.frame_bytes = geometry->total_bytes;
   s_xfer_app.drive_passes = passes;
   s_xfer_app.drive_pass = 0u;
-  s_xfer_app.drive_mode = mode;
   s_xfer_app.panel_up = true;
-  s_xfer_app.plane_size = geometry->layout == OD_COLOR_LAYOUT_CONTROLLER_PLANES
-                        ? geometry->part_bytes[0] : 0u;
   return true;
 }
 
@@ -1088,10 +1084,40 @@ static void xfer_app_adopt_full(const od_color_geometry_t *geometry)
 {
   s_xfer_app.mode = XFER_APP_FULL;
   s_xfer_app.geometry = *geometry;
-  s_xfer_app.plane_size = geometry->layout == OD_COLOR_LAYOUT_CONTROLLER_PLANES
-      ? geometry->part_bytes[0] : 0u;
   s_xfer_app.current_plane = geometry->initial_plane == OD_COLOR_PLANE_0 ? 0u : 1u;
   s_xfer_app.panel_up = true;
+}
+
+extern "C" bool od_xfer_app_begin_store(uint8_t slot, const od_color_geometry_t *geometry)
+{
+  const struct DisplayConfig *d = display_cfg();
+
+  if (d == nullptr || !od_store_begin(slot, d->pixel_width, d->pixel_height, d->color_scheme,
+                                      1u, geometry->total_bytes)) {
+    return false;
+  }
+  s_xfer_app.mode = XFER_APP_STORE;
+  s_xfer_app.geometry = *geometry;
+  return true;
+}
+
+extern "C" bool od_action_app_display_busy(void)
+{
+  // Refresh and action service run synchronously on the same loop.
+  return s_pending_slot >= 0 || s_boot_defer.pending;
+}
+
+extern "C" void od_action_app_invalidate(bool reset_slideshow)
+{
+  (void)reset_slideshow;
+  s_pending_slot = -1;
+}
+
+extern "C" bool opendisplay_display_config_busy(void)
+{
+  // Deferred boot draws run only after the link closes and read the config then.
+  return od_xfer_owns_hardware() || od_store_storing() || s_xfer_app.mode != XFER_APP_IDLE ||
+         s_pending_slot >= 0;
 }
 
 extern "C" bool od_xfer_app_begin_full(const od_color_geometry_t *geometry)
@@ -1113,20 +1139,6 @@ extern "C" bool od_xfer_app_begin_full(const od_color_geometry_t *geometry)
 
   memset(&s_xfer_app, 0, sizeof(s_xfer_app));
 
-  /* PRELOAD: store instead of display. Checked before the panel is powered, so an upload
-   * bound for flash never spins the rail up or costs a refresh. */
-  uint8_t slot = 0u;
-  if (od_cmd_flash_take_arm(&slot)) {
-    if (!od_imgstore_begin(slot, d->pixel_width, d->pixel_height, d->color_scheme,
-                           1u, geometry->total_bytes)) {
-      return false;
-    }
-    s_xfer_app.mode = XFER_APP_FULL;
-    s_xfer_app.geometry = *geometry;
-    s_xfer_app.to_flash = true;
-    return true;
-  }
-
   display_power_set(true);
   /* Mode 0 by convention is the plain full refresh. */
   if (!od_epd_shim_begin(d->instance_number, 0u, d->rotation,
@@ -1147,7 +1159,7 @@ extern "C" bool od_xfer_app_begin_full(const od_color_geometry_t *geometry)
  * pass at each frame boundary inside xfer_app_write_full. */
 static bool xfer_app_streaming(void)
 {
-  return s_xfer_app.mode == XFER_APP_FULL || s_xfer_app.mode == XFER_APP_DRIVE;
+  return s_xfer_app.mode != XFER_APP_IDLE;
 }
 
 extern "C" uint32_t od_xfer_app_write(uint32_t stream_offset, od_span_t data)
@@ -1193,9 +1205,9 @@ extern "C" bool od_xfer_app_refresh(uint8_t mode, bool *completed)
   if (completed == nullptr || !xfer_app_streaming()) {
     return false;
   }
-  if (s_xfer_app.to_flash) {
+  if (s_xfer_app.mode == XFER_APP_STORE) {
     uint32_t digest = 0u;
-    const bool stored = od_imgstore_finish(&digest);
+    const bool stored = od_store_finish(&digest);
     memset(&s_xfer_app, 0, sizeof(s_xfer_app));
     *completed = stored;
     return true;
@@ -1248,12 +1260,12 @@ extern "C" void od_xfer_app_set_displayed_etag(uint32_t etag)
 extern "C" bool od_display_from_slot_arm(uint8_t index)
 {
   const struct DisplayConfig *d = display_cfg();
-  od_imgstore_slot_t slot;
+  od_store_slot_t slot;
 
   if (d == nullptr || s_xfer_app.mode != XFER_APP_IDLE) {
     return false;
   }
-  if (!od_imgstore_slot(index, &slot) || slot.state != OD_SLOT_VALID) {
+  if (!od_store_slot(index, &slot) || slot.state != OD_SLOT_VALID) {
     return false;
   }
   /* A stored plane set is only meaningful for the panel it was rendered for. Refusing a
@@ -1264,9 +1276,14 @@ extern "C" bool od_display_from_slot_arm(uint8_t index)
     return false;
   }
   displayed_etag_forget();
+  if (s_pending_slot >= 0) {
+    od_action_slot_done(od_hal_uptime_ms());
+  }
   s_pending_slot = (int16_t)index;
   return true;
 }
+
+static void display_slot(uint8_t index);
 
 /* Runs from the application loop, not the command handler: the reply has to be queued before
  * the panel takes its 10-20 s, or a successful display reports as a host timeout. */
@@ -1293,10 +1310,16 @@ extern "C" void opendisplay_display_service(void)
   const uint8_t index = (uint8_t)s_pending_slot;
   s_pending_slot = -1;
 
+  display_slot(index);
+  od_action_slot_done(od_hal_uptime_ms());
+}
+
+static void display_slot(uint8_t index)
+{
   const struct DisplayConfig *d = display_cfg();
-  od_imgstore_slot_t slot;
+  od_store_slot_t slot;
   od_color_geometry_t geometry;
-  if (d == nullptr || !od_imgstore_slot(index, &slot) || slot.state != OD_SLOT_VALID
+  if (d == nullptr || !od_store_slot(index, &slot) || slot.state != OD_SLOT_VALID
       || s_xfer_app.mode != XFER_APP_IDLE) {
     return;
   }
@@ -1328,7 +1351,7 @@ extern "C" void opendisplay_display_service(void)
     if (n > OPENDISPLAY_DECOMPRESSION_CHUNK_SIZE) {
       n = OPENDISPLAY_DECOMPRESSION_CHUNK_SIZE;
     }
-    ok = od_imgstore_read(index, off, s_decompression_chunk, n)
+    ok = od_store_read(index, off, s_decompression_chunk, n)
       && xfer_app_write_full(off, od_span_make(s_decompression_chunk, n));
     off += n;
   }

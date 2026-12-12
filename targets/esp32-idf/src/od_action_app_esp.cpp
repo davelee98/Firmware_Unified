@@ -1,8 +1,7 @@
 /* od_action_app on ESP32 -- the effects the 0xB2 action runner can drive here.
  *
  * The LED goes through device_control's LED_ACTIVATE path, so an action flash is displaced by a
- * host LED command like any other run. There is no image store, and od_action loads a
- * DISPLAY_SLOT entry as inactive (OD_CAP_IMGSTORE is 0), so display_slot is never reached.
+ * host LED command like any other run. DISPLAY_SLOT uses the same queue as CMD_FLASH_DISPLAY.
  *
  * BUZZER entries load as inactive too: od_action names a melody by id, and no melody table
  * exists for the id to index. The passive-buzzer press chirp stays on its flag bit for a config
@@ -12,8 +11,12 @@
 
 #include <limits.h>
 
+#include "freertos/FreeRTOS.h"
+
 #include "device_control.h"
+#include "display_service.h"
 #include "od_hal_adc.h"
+#include "od_flash_app.h"
 
 extern "C" void od_action_app_led(uint8_t colour, uint8_t brightness)
 {
@@ -25,9 +28,29 @@ extern "C" void od_action_app_led_stop(void)
     ledActionStop();
 }
 
-extern "C" void od_action_app_display_slot(uint8_t slot)
+extern "C" bool od_action_app_display_slot(uint8_t slot)
 {
-    (void)slot;
+    return od_display_from_slot_arm(slot);
+}
+
+static portMUX_TYPE s_event_mux = portMUX_INITIALIZER_UNLOCKED;
+
+extern "C" uint32_t od_action_app_lock(void)
+{
+    portENTER_CRITICAL(&s_event_mux);
+    return 0u;
+}
+
+extern "C" void od_action_app_unlock(uint32_t key)
+{
+    (void)key;
+    portEXIT_CRITICAL(&s_event_mux);
+}
+
+extern "C" void od_action_app_invalidate(bool reset_slideshow)
+{
+    (void)reset_slideshow;
+    displayDropPendingSlot();
 }
 
 extern "C" void od_action_app_buzzer(uint8_t melody)

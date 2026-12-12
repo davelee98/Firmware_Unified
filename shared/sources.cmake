@@ -323,12 +323,33 @@ set(OD_SHARED_SOURCES_APP_SPI_RAW
     "${CMAKE_CURRENT_LIST_DIR}/core/od_cmd_spi_raw.c"
 )
 
-# APP_IMGSTORE is the external SPI NOR image store: a real NOR driver and fixed-slot storage
-# over shared/hal/od_hal_spi.h. Needs a flash chip on config-named pins and a target
-# implementation of the SPI seam, so it is gated by OD_CAP_IMGSTORE and only BG22 takes it.
+# APP_IMGSTORE is fixed-slot storage over the synchronous od_flash_nor.h calls.
 set(OD_SHARED_SOURCES_APP_IMGSTORE
-    "${CMAKE_CURRENT_LIST_DIR}/core/od_flash_nor.c"
     "${CMAKE_CURRENT_LIST_DIR}/core/od_imgstore.c"
+)
+
+# HAL_SPI_NOR implements those calls for external flash over shared/hal/od_hal_spi.h.
+set(OD_SHARED_SOURCES_HAL_SPI_NOR
+    "${CMAKE_CURRENT_LIST_DIR}/core/od_flash_nor.c"
+)
+
+# Slot commands shared by the raw and card backends.
+set(OD_SHARED_SOURCES_APP_FLASH
+    "${CMAKE_CURRENT_LIST_DIR}/core/od_cmd_flash.c"
+)
+
+set(OD_SHARED_SOURCES_APP_FLASH_RAW
+    ${OD_SHARED_SOURCES_APP_FLASH}
+    "${CMAKE_CURRENT_LIST_DIR}/core/od_store_raw.c"
+)
+
+set(OD_SHARED_SOURCES_APP_SD_RECORD
+    "${CMAKE_CURRENT_LIST_DIR}/core/od_sd_record.c"
+)
+
+# ODF headers use the config index and config-store CRC.
+set(OD_SHARED_SOURCES_APP_ODF
+    "${CMAKE_CURRENT_LIST_DIR}/core/od_odf.c"
 )
 
 # APP_ACTION is the trigger -> effect table: the generalisation of the

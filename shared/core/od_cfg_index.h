@@ -27,6 +27,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "od_caps.h"
 #include "opendisplay_structs.h"
 
 #ifdef __cplusplus
@@ -66,6 +67,14 @@ int od_cfg_index_build(void);
 int od_cfg_index_count(void);
 const od_cfg_entry_t *od_cfg_index_entry(int i);
 
+#if OD_CAP_PANEL_CANDIDATES
+/* Iterate the shared alternate slots for one display. The limit spans all displays' slots,
+ * or is zero if this display has no available set. Entry returns NULL for other displays'
+ * slots. Returned entries describe the inner packet body. */
+int od_cfg_alt_slot_limit(uint8_t instance);
+const od_cfg_entry_t *od_cfg_alt_entry(uint8_t instance, int i);
+#endif
+
 /* Find the Nth packet of a type (nth is 0-based). NULL when there is no such packet. */
 const od_cfg_entry_t *od_cfg_find(uint8_t type, uint8_t nth);
 
@@ -94,6 +103,10 @@ bool od_cfg_has_drive_data(uint8_t instance, uint8_t color_scheme);
  * (3,2,1,0) for panel_ic 0x0028 and 0x0048, (3,1,2,0) for every other panel. A 0xB1 without the
  * flag holds the BWRY identity map, which read as a GRAY4 map would invert the panel. */
 void od_cfg_gray4_code_map(uint8_t instance, uint16_t panel_ic, uint8_t out[4]);
+
+struct DisplayConfig;
+/* CRC of the 15 ODF replay-identity bytes for a validated display layout. */
+uint32_t od_cfg_frame_identity(const struct DisplayConfig *d);
 
 #ifdef __cplusplus
 }

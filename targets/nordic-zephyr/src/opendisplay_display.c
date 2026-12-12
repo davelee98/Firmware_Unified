@@ -40,7 +40,7 @@
 #include "od_boot_render_gate.h"
 #if OD_CAP_IMGSTORE
 #include "od_cmd_flash.h"
-#include "od_imgstore.h"
+#include "od_store.h"
 #endif
 
 #include <string.h>
@@ -245,16 +245,8 @@ static void displayed_etag_forget(void)
 #endif
 }
 
-static void xfer_app_clear(void)
+static void xfer_app_clear_panel(void)
 {
-#if OD_CAP_IMGSTORE
-  if (s_to_flash) {
-    od_flash_store_abort();
-  }
-  s_to_flash = false;
-  od_cmd_flash_clear_arm();
-  s_pending_slot = -1;
-#endif
   /* The boot render owns the panel from its own thread: tearing SPIM down under it is the race
    * the gate exists for. Nothing of an upload's is on the panel while it is held. */
   if (od_boot_render_gate_busy()) {
@@ -263,6 +255,18 @@ static void xfer_app_clear(void)
   od_display_abort();
   od_epd_spi_deinit();
   (void)od_epd_spi_fault_reset();
+}
+
+static void xfer_app_clear(void)
+{
+#if OD_CAP_IMGSTORE
+  if (s_to_flash) {
+    od_flash_store_abort();
+  }
+  s_to_flash = false;
+  s_pending_slot = -1;
+#endif
+  xfer_app_clear_panel();
 }
 
 void od_drive_app_abort(void)
@@ -614,6 +618,40 @@ static bool display_started(od_display_rc_t rc, const char *what)
   return true;
 }
 
+static bool begin_full_panel(const od_color_geometry_t *geometry)
+{
+  if (od_boot_render_gate_busy()) {
+    od_xfer_app_note_start_error(OD_ERR_PANEL_BUSY);
+    od_log_warn("display: full upload refused, boot render in flight");
+    return false;
+  }
+  return display_started(od_display_begin_full(geometry), "full upload");
+}
+
+bool opendisplay_display_config_busy(void)
+{
+#if OD_CAP_IMGSTORE
+  if (od_store_storing() || s_pending_slot >= 0) {
+    return true;
+  }
+#endif
+  return od_xfer_owns_hardware() || od_display_active() || od_boot_render_gate_busy() || s_boot_pending;
+}
+
+#if OD_CAP_IMGSTORE
+bool od_xfer_app_begin_store(uint8_t slot, const od_color_geometry_t *geometry)
+{
+  const struct DisplayConfig *d = display_cfg();
+
+  if (d == NULL || !od_flash_store_begin(slot, d->pixel_width, d->pixel_height, d->color_scheme,
+                                         geometry->total_bytes)) {
+    return false;
+  }
+  s_to_flash = true;
+  return true;
+}
+#endif
+
 bool od_xfer_app_begin_full(const od_color_geometry_t *geometry)
 {
   const struct DisplayConfig *d = display_cfg();
@@ -621,27 +659,7 @@ bool od_xfer_app_begin_full(const od_color_geometry_t *geometry)
   if (d == NULL || geometry == NULL || geometry->total_bytes == 0u) {
     return false;
   }
-#if OD_CAP_IMGSTORE
-  /* Checked before the rail comes up, so a stored upload costs no refresh. */
-  {
-    uint8_t slot = 0u;
-
-    if (od_cmd_flash_take_arm(&slot)) {
-      if (!od_flash_store_begin(slot, d->pixel_width, d->pixel_height, d->color_scheme,
-                                geometry->total_bytes)) {
-        return false;
-      }
-      s_to_flash = true;
-      return true;
-    }
-  }
-#endif
-  if (od_boot_render_gate_busy()) {
-    od_xfer_app_note_start_error(OD_ERR_PANEL_BUSY);
-    od_log_warn("display: full upload refused, boot render in flight");
-    return false;
-  }
-  return display_started(od_display_begin_full(geometry), "full upload");
+  return begin_full_panel(geometry);
 }
 
 #if OD_CAP_PARTIAL
@@ -667,7 +685,7 @@ uint32_t od_xfer_app_write(uint32_t stream_offset, od_span_t data)
   }
 #if OD_CAP_IMGSTORE
   if (s_to_flash) {
-    return od_imgstore_write(data.p, (uint32_t)data.n) ? (uint32_t)data.n : 0u;
+    return od_store_write(data.p, (uint32_t)data.n) ? (uint32_t)data.n : 0u;
   }
 #endif
   od_watchdog_app_phase(OD_WDT_PHASE_STREAM);
@@ -746,14 +764,14 @@ uint32_t od_xfer_app_now_ms(void)
 bool od_display_from_slot_arm(uint8_t index)
 {
   const struct DisplayConfig *d = display_cfg();
-  od_imgstore_slot_t slot;
+  od_store_slot_t slot;
   bool valid;
 
   if (d == NULL || xfer_app_busy() || od_display_needs_migration()) {
     return false;
   }
   od_flash_store_wake();
-  valid = od_imgstore_slot(index, &slot) && slot.state == OD_SLOT_VALID;
+  valid = od_store_slot(index, &slot) && slot.state == OD_SLOT_VALID;
   od_flash_store_sleep();
   /* A stored frame only means something on the panel it was rendered for. */
   if (!valid || slot.width != d->pixel_width || slot.height != d->pixel_height
@@ -767,7 +785,7 @@ bool od_display_from_slot_arm(uint8_t index)
 static void display_pending_slot(void)
 {
   const struct DisplayConfig *d = display_cfg();
-  od_imgstore_slot_t slot;
+  od_store_slot_t slot;
   od_color_geometry_t geometry;
   uint8_t index;
   uint32_t off = 0u;
@@ -781,12 +799,11 @@ static void display_pending_slot(void)
     return;
   }
   od_flash_store_wake();
-  ok = od_imgstore_slot(index, &slot) && slot.state == OD_SLOT_VALID
+  ok = od_store_slot(index, &slot) && slot.state == OD_SLOT_VALID
       && slot.payload_len == geometry.total_bytes;
   if (ok) {
-    od_cmd_flash_clear_arm();
     displayed_etag_forget();
-    ok = od_xfer_app_begin_full(&geometry);
+    ok = begin_full_panel(&geometry);
   }
   while (ok && off < slot.payload_len) {
     uint32_t n = slot.payload_len - off;
@@ -794,7 +811,7 @@ static void display_pending_slot(void)
     if (n > OPENDISPLAY_DECOMPRESSION_CHUNK_SIZE) {
       n = OPENDISPLAY_DECOMPRESSION_CHUNK_SIZE;
     }
-    ok = od_imgstore_read(index, off, s_decompression_chunk, n)
+    ok = od_store_read(index, off, s_decompression_chunk, n)
         && od_xfer_app_write(off, od_span_make(s_decompression_chunk, n)) == n;
     off += n;
   }
@@ -802,7 +819,7 @@ static void display_pending_slot(void)
   if (ok) {
     ok = od_xfer_app_refresh(REFRESH_FULL, &completed) && completed;
   } else if (xfer_app_busy()) {
-    xfer_app_clear();
+    xfer_app_clear_panel();
   }
   if (!ok) {
     od_log_error("flash: display of slot %u failed", (unsigned)index);

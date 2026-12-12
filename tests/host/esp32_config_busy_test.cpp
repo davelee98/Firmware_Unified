@@ -1,0 +1,288 @@
+#include "communication.h"
+#include "config_parser.h"
+#include "display_native.h"
+#include "display_service.h"
+#include "esp_heap_caps.h"
+#include "link_owner.h"
+#include "od_action.h"
+#include "od_cmd_reply.h"
+#include "od_cmd_test_ctx.h"
+#include "od_config.h"
+#include "od_config_store.h"
+#include "od_claim_mode.h"
+#include "od_controller_esp.h"
+#include "od_watchdog_app.h"
+#include "od_display.h"
+#include "od_display_esp.h"
+#include "od_epd_esp.h"
+#include "od_flash_app.h"
+#include "od_hal_sleep.h"
+#include "od_hal_time.h"
+#include "od_reply.h"
+#include "od_spi_raw_app.h"
+#include "od_store.h"
+#include "od_store_esp.h"
+#include "od_xfer.h"
+#include "od_xfer_app.h"
+#include "touch_input.h"
+
+#include <cassert>
+#include <cstring>
+#include <initializer_list>
+
+od_cmd_result_t handleClearConfig(const od_cmd_ctx_t *ctx);
+
+struct od_config globalConfig;
+uint32_t displayed_etag;
+volatile uint8_t pwrmgmState;
+static bool transfer;
+static bool storing;
+static bool display;
+static bool queued_boot;
+static bool raw;
+static bool reply_fails;
+static bool write_flushed;
+static unsigned rtc_cycle_clears;
+static unsigned saved;
+static unsigned cleared;
+static unsigned invalidated;
+static unsigned remounted;
+static unsigned slot_done;
+static unsigned refreshed;
+static bool slot_read_fails;
+static uint8_t response[4];
+
+void od_action_slot_done(uint32_t) { ++slot_done; }
+
+bool od_xfer_owns_hardware(void) { return transfer; }
+bool od_store_storing(void) { return storing; }
+bool od_display_active(void) { return display; }
+bool opendisplay_display_spi_raw_is_open(void) { return raw; }
+bool epdSessionIsWarm(void) { return false; }
+void epdSessionForceOff(void) {}
+const struct od_controller_desc *od_controller_esp(void)
+{
+    static const struct od_controller_desc controller = {};
+    return &controller;
+}
+void od_controller_esp_describe(const struct DisplayConfig *, struct od_controller_desc *out)
+{
+    *out = *od_controller_esp();
+}
+bool od_watchdog_app_safe_mode(void) { return false; }
+bool od_display_needs_migration(void) { return false; }
+const od_store_info_t *od_store_status(void)
+{
+    static const od_store_info_t info = {true, 2, 0, 4096, 12288};
+    return &info;
+}
+bool od_store_slot(uint8_t, od_store_slot_t *slot)
+{
+    *slot = {OD_SLOT_VALID, 8, 2, OD_COLOR_SCHEME_MONO, 1, 2, 0};
+    return true;
+}
+static const uint8_t slot_frame[] = {0x81, 0x42};
+
+uint8_t *od_store_esp_alloc_frame(uint32_t size)
+{
+    return static_cast<uint8_t *>(heap_caps_malloc(size, MALLOC_CAP_8BIT));
+}
+bool od_store_read(uint8_t index, uint32_t offset, uint8_t *dst, uint32_t len)
+{
+    assert(index == 0 && offset == 0 && len == sizeof slot_frame);
+    if (slot_read_fails) {
+        return false;
+    }
+    std::memcpy(dst, slot_frame, len);
+    return true;
+}
+od_display_rc_t od_display_begin_full(const od_color_geometry_t *geometry)
+{
+    assert(geometry->total_bytes == sizeof slot_frame);
+    display = true;
+    return OD_DISPLAY_OK;
+}
+bool od_display_write(uint32_t offset, const uint8_t *data, size_t len)
+{
+    assert(display && offset == 0 && len == sizeof slot_frame);
+    assert(std::memcmp(data, slot_frame, len) == 0);
+    return true;
+}
+bool od_display_refresh(uint8_t mode)
+{
+    assert(display && mode == 0);
+    display = false;
+    ++refreshed;
+    return true;
+}
+void od_display_abort(void) { display = false; }
+bool od_epd_esp_faulted(void) { return false; }
+void touchSuspendForEpdRefresh(void) {}
+void touchResumeAfterEpdRefresh(void) {}
+void linkStampRefreshEnd(void) {}
+void requestAdvertisingRestart(void) {}
+void od_watchdog_app_phase(uint8_t) {}
+void od_xfer_app_note_start_error(uint8_t) { assert(false); }
+void od_xfer_note_refresh_stored(void) { assert(false); }
+bool od_store_write(const uint8_t *, uint32_t) { assert(false); return false; }
+bool od_store_finish(uint32_t *) { assert(false); return false; }
+void od_store_abort(void) { assert(false); }
+bool native_init_failed(void) { assert(false); return true; }
+void native_prepare_hardware(void) { assert(false); }
+void native_direct_write_reset(void) { assert(false); }
+bool native_direct_write_chunk(const uint8_t *, uint32_t) { assert(false); return false; }
+bool native_partial_write_chunk(const uint8_t *, uint32_t) { assert(false); return false; }
+bool native_partial_refresh(int) { assert(false); return false; }
+bool native_drive_refresh(uint8_t, uint8_t) { assert(false); return false; }
+bool native_wait_refresh(int) { assert(false); return false; }
+void native_direct_refresh(int) { assert(false); }
+void displayRailAcquire(void) { assert(false); }
+void displayRailRelease(bool) { assert(false); }
+void displayRailReleaseHold(void) { assert(false); }
+
+void displayRequestBootAfterConfigWrite(void) { queued_boot = true; }
+void notifyConfigChangedOverBle(void) {}
+void deepSleepClearRtcCycle(void) { ++rtc_cycle_clears; }
+void initWiFi(bool) {}
+bool lanTlsSessionEstablished(void) { return false; }
+bool od_claim_mode_active(void) { return false; }
+bool saveConfig(uint8_t *, uint32_t)
+{
+    assert(invalidated == remounted);
+    ++saved;
+    write_flushed = false;
+    return true;
+}
+bool loadGlobalConfig(bool reset_slideshow)
+{
+    (void)reset_slideshow;
+    assert(invalidated == remounted + 1);
+    assert(reply_fails || write_flushed);
+    return true;
+}
+bool clearStoredConfig(void) { ++cleared; return true; }
+void od_cmd_flash_invalidate_arms(void) { ++invalidated; }
+void od_store_esp_reload(const struct od_config &, uint32_t) { ++remounted; }
+uint8_t od_config_store_save_error(void) { return OD_ERR_CONFIG_WRITE_FAILED; }
+
+bool od_hal_radio_tag_is_live(od_origin_t, uint32_t) { return !reply_fails; }
+
+od_radio_result_t od_hal_radio_send(od_origin_t, uint32_t, const uint8_t *frame, uint16_t len)
+{
+    assert(len == sizeof response);
+    std::memcpy(response, frame, len);
+    if (frame[0] == RESP_ACK && invalidated != remounted) {
+        assert(invalidated == remounted + 1);
+        write_flushed = true;
+    }
+    return OD_RADIO_SENT;
+}
+
+void od_txq_app_dropped(const od_reply_t *, uint16_t, od_radio_result_t) { assert(false); }
+uint32_t od_hal_uptime_ms(void) { return 0; }
+void od_hal_delay_ms(uint32_t) { assert(false); }
+void od_watchdog_app_service(void) { assert(false); }
+
+od_txq_status_t od_reply(od_tx_reservation_t *r, const od_reply_t *rp, const uint8_t *frame,
+                         uint16_t len)
+{
+    return od_txq_commit(r, rp, frame, len);
+}
+
+od_txq_status_t od_reply_refusal(od_tx_reservation_t *r, const od_reply_t *rp,
+                                 const uint8_t *frame, uint16_t len)
+{
+    return od_reply(r, rp, frame, len);
+}
+
+od_txq_status_t od_reply_plain(od_tx_reservation_t *r, const od_reply_t *rp, const uint8_t *frame,
+                               uint16_t len)
+{
+    return od_reply(r, rp, frame, len);
+}
+
+static void expect_busy(uint8_t op)
+{
+    const uint8_t expected[] = {RESP_NACK, op, OD_ERR_CONFIG_WRITE_BUSY, 0};
+    assert(std::memcmp(response, expected, sizeof expected) == 0);
+}
+
+int main()
+{
+    const auto run = [](auto handler, auto... args) {
+        od_tx_reservation_t reservation = {};
+        assert(od_txq_reserve(1, &reservation) == OD_TXQ_OK);
+        const auto ctx = od_test_cmd_ctx({OD_ORIGIN_BLE, 1}, &reservation, 3, false);
+        const auto result = handler(&ctx, args...);
+        od_txq_release(&reservation);
+        (void)od_txq_process();
+        return result;
+    };
+    uint8_t single[] = {0x20};
+    uint8_t start[CONFIG_CHUNK_SIZE_WITH_PREFIX] = {CONFIG_CHUNK_SIZE + 1, 0};
+    uint8_t final[] = {0};
+
+    for (bool *owner : {&transfer, &storing, &display, &raw}) {
+        *owner = true;
+        assert(run(handleWriteConfig, single, sizeof single) == OD_CMD_NACK);
+        expect_busy(RESP_CONFIG_WRITE);
+        assert(run(handleClearConfig) == OD_CMD_NACK);
+        expect_busy(RESP_CONFIG_CLEAR);
+        assert(run(handleWriteConfig, start, sizeof start) == OD_CMD_OK);
+        assert(run(handleWriteConfigChunk, final, sizeof final) == OD_CMD_NACK);
+        expect_busy(RESP_CONFIG_CHUNK);
+        *owner = false;
+        assert(run(handleWriteConfigChunk, final, sizeof final) == OD_CMD_NACK);
+        assert(response[2] == OD_ERR_CONFIG_WRITE_FAILED);
+    }
+    epdRefreshInProgress = true;
+    assert(run(handleWriteConfig, single, sizeof single) == OD_CMD_NACK);
+    expect_busy(RESP_CONFIG_WRITE);
+    epdRefreshInProgress = false;
+    assert(saved == 0 && cleared == 0 && invalidated == 0 && remounted == 0);
+
+    reply_fails = true;
+    assert(run(handleWriteConfig, single, sizeof single) == OD_CMD_NACK);
+    assert(saved == 1 && invalidated == 1 && remounted == 1);
+    reply_fails = false;
+    assert(run(handleWriteConfig, start, sizeof start) == OD_CMD_OK);
+    assert(run(handleWriteConfigChunk, final, sizeof final) == OD_CMD_OK);
+    assert(queued_boot);
+    assert(run(handleWriteConfig, single, sizeof single) == OD_CMD_OK);
+    assert(rtc_cycle_clears == 3);
+    assert(run(handleClearConfig) == OD_CMD_OK);
+    assert(rtc_cycle_clears == 3);
+    assert(saved == 3 && cleared == 1 && invalidated == 4 && remounted == 4);
+
+    globalConfig.loaded = true;
+    globalConfig.display_count = 1;
+    auto &panel = globalConfig.displays[0];
+    panel.pixel_width = 8;
+    panel.pixel_height = 2;
+    panel.color_scheme = OD_COLOR_SCHEME_MONO;
+    assert(queued_boot);
+    assert(od_display_from_slot_arm(0));
+    assert(od_display_from_slot_arm(1));
+    assert(slot_done == 1u);
+    assert(run(handleWriteConfig, single, sizeof single) == OD_CMD_NACK);
+    expect_busy(RESP_CONFIG_WRITE);
+    assert(saved == 3 && invalidated == 4 && remounted == 4);
+
+    assert(displaySlotPending());
+    displayDropPendingSlot();
+    assert(!displaySlotPending());
+    assert(run(handleWriteConfig, single, sizeof single) == OD_CMD_OK);
+
+    transfer = true;
+    assert(!od_display_from_slot_arm(0) && !displaySlotPending());
+    transfer = false;
+
+    assert(od_display_from_slot_arm(0));
+    displayServicePendingSlot();
+    assert(!displaySlotPending() && refreshed == 1u && slot_done == 2u);
+
+    slot_read_fails = true;
+    assert(od_display_from_slot_arm(0));
+    displayServicePendingSlot();
+    assert(!displaySlotPending() && refreshed == 1u && slot_done == 3u);
+}

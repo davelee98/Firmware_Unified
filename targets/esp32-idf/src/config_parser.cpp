@@ -1,10 +1,12 @@
 #include "config_parser.h"
 #include "od_action.h"
+#include "od_hal_time.h"
 #include "od_controller_esp.h"
 #include "factory_config.h"
 #include "structs.h"
 #include "od_log.h"
 #include "encryption_state.h"
+#include "od_cfg_index.h"
 #include "od_cfg_policy.h"
 #include "od_claim_mode.h"
 #include "od_sec2.h"
@@ -108,6 +110,8 @@ bool clearStoredConfig(void) {
     /* One memset, not two: securityConfig is a member of globalConfig now, so zeroing the
      * config zeroes the key as well. */
     od_config_reset(&globalConfig);
+    (void)od_cfg_index_build();
+    od_action_reload(od_hal_uptime_ms());
     wifiConfigured = false;
     wifiSsid[0] = '\0';
     wifiPassword[0] = '\0';
@@ -265,7 +269,8 @@ static void logWifiRuntimeState() {
  * what is left here is this target's own: the LED re-detect, the WiFi apply, and target-specific
  * configuration/runtime detail. Shared parsing reports its own outcomes directly.
  */
-bool loadGlobalConfig(){
+bool loadGlobalConfig(bool reset_slideshow){
+    const auto reloadActions = reset_slideshow ? od_action_reload : od_action_reload_retained;
     wifiConfigured = false;
     wifiSsid[0] = '\0';
     wifiPassword[0] = '\0';
@@ -276,7 +281,7 @@ bool loadGlobalConfig(){
     if (!loadConfig(configData, &configLen)) {
         od_config_reset(&globalConfig);
         od_controller_esp_reload();
-        od_action_reload();
+        reloadActions(od_hal_uptime_ms());
         return false;
     }
 
@@ -285,8 +290,8 @@ bool loadGlobalConfig(){
      * so `loaded` is what consumers must read, not the counts. */
     const enum od_config_tlv_result walk =
         od_config_parse(&globalConfig, od_span_make(configData, configLen), nullptr);
-    od_controller_esp_reload();   // rebuilds od_cfg_index, which od_action reads the table through
-    od_action_reload();
+    od_controller_esp_reload();
+    reloadActions(od_hal_uptime_ms());
     if (walk != OD_CFG_TLV_OK) return false;
 
     if (globalConfig.led_count > 0) {
@@ -341,7 +346,7 @@ void full_config_init() {
     return;
 #endif
 
-    bool configLoaded = loadGlobalConfig();
+    bool configLoaded = loadGlobalConfig(false);
     if (!configLoaded && tryProvisionFactoryEmbed()) {
         configLoaded = loadGlobalConfig();
         s_factoryProvisioned = configLoaded;

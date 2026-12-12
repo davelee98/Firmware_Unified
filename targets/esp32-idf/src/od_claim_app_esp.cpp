@@ -1,6 +1,9 @@
 /* ESP32 half of shared/core/od_claim_app.h (except od_claim_app_draw, boot_screen side) and
  * shared/hal/od_hal_reset.h. */
 
+#include "od_action.h"
+#include "od_hal_time.h"
+#include "od_store_esp.h"
 #include "od_claim_app.h"
 #include "od_hal_reset.h"
 
@@ -89,9 +92,11 @@ extern "C" void od_hal_reset_reboot(void)
  * (od_claim_app.h allows a no-op). */
 extern "C" void od_claim_app_signal(enum od_claim_signal sig, uint8_t arg)
 {
+    if (sig == OD_CLAIM_SIG_CM_WAITING) {
+        od_action_set_claim_mode(true, od_hal_uptime_ms());
+    }
     OD_SEC2_TRACE("signal %u arg %u (LED/buzzer pattern; no-op on this target)", (unsigned)sig,
                   (unsigned)arg);
-    (void)sig;
     (void)arg;
 }
 
@@ -127,10 +132,9 @@ extern "C" void od_claim_app_wait_ms(uint32_t ms)
 
 /* ------------------------------------------------------------------ factory reset --- */
 
-/* No image store on this target. */
 extern "C" bool od_claim_app_erase_images(void)
 {
-    return true;
+    return od_store_esp_erase_partition();
 }
 
 /* FACTORY_RESET.md R5b: bonds and extras. NimBLE here persists no bonds, but NVS is

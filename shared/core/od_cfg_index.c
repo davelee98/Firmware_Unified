@@ -16,12 +16,79 @@ static uint8_t        s_count;
 static uint32_t       s_blob_len;
 static uint32_t       s_gen;
 
+#if OD_CAP_PANEL_CANDIDATES
+/* Default entries grow from the front. Alternate entries use the remaining slots from
+ * the back so that even interleaved wrappers cannot displace a default entry. */
+static uint8_t s_alt_count;
+static uint8_t s_alt_dropped[32]; /* one bit per display instance */
+
+static bool alt_dropped(uint8_t instance)
+{
+    return (s_alt_dropped[instance / 8u] & (1u << (instance % 8u))) != 0u;
+}
+
+static void drop_alt(uint8_t instance)
+{
+    s_alt_dropped[instance / 8u] |= (uint8_t)(1u << (instance % 8u));
+    unsigned dst = OD_CFG_INDEX_MAX;
+    for (unsigned src = OD_CFG_INDEX_MAX; src > OD_CFG_INDEX_MAX - s_alt_count;) {
+        const od_cfg_entry_t *e = &s_index[--src];
+        if (e->instance != instance) {
+            s_index[--dst] = *e;
+        }
+    }
+    s_alt_count = (uint8_t)(OD_CFG_INDEX_MAX - dst);
+}
+#endif
+
 /* Read from the PAYLOAD, hiding the record header. od_hal_nvs_read offsets are into the whole
  * record, and every offset this module stores is payload-relative. */
 static bool read_payload(uint32_t off, void *dst, uint32_t len)
 {
     return od_hal_nvs_read(OD_CONFIG_STORE_HEADER_SIZE + off, dst, len) == OD_HAL_NVS_OK;
 }
+
+#if OD_CAP_PANEL_CANDIDATES
+static bool index_alt(uint32_t off, uint16_t len)
+{
+    struct DisplayAltHead head;
+    uint8_t inner[2];
+    uint16_t min_len;
+
+    if (len < sizeof(head) + sizeof(inner)) {
+        return true;
+    }
+    if (!read_payload(off, &head, sizeof(head))) {
+        return false;
+    }
+    switch (head.inner_id) {
+    case OD_PKT_DISPLAY_PANEL: min_len = sizeof(struct DisplayPanelHead); break;
+    case OD_PKT_DISPLAY_MODE:  min_len = sizeof(struct DisplayModeHead); break;
+    case OD_PKT_DISPLAY_LUT:   min_len = sizeof(struct DisplayLutHead); break;
+    default: return true;
+    }
+    off += sizeof(head);
+    len -= sizeof(head);
+    if (len < min_len) {
+        return true;
+    }
+    if (!read_payload(off, inner, sizeof(inner))) {
+        return false;
+    }
+    if (head.instance_number != inner[0] || alt_dropped(inner[0])) {
+        return true;
+    }
+    if (s_count + s_alt_count == OD_CFG_INDEX_MAX) {
+        drop_alt(inner[0]);
+    } else {
+        s_index[OD_CFG_INDEX_MAX - ++s_alt_count] = (od_cfg_entry_t){
+            .type = head.inner_id, .instance = inner[0], .sub = inner[1],
+            .offset = (uint16_t)off, .len = len,
+        };
+    }
+    return true;
+}
+#endif
 
 static uint32_t le32(const uint8_t *p)
 {
@@ -37,6 +104,10 @@ int od_cfg_index_build(void)
     s_count = 0;
     s_blob_len = 0;
     s_gen = od_config_store_generation();
+#if OD_CAP_PANEL_CANDIDATES
+    s_alt_count = 0u;
+    memset(s_alt_dropped, 0, sizeof(s_alt_dropped));
+#endif
 
     if (od_hal_nvs_size(&record_len) != OD_HAL_NVS_OK ||
         record_len <= OD_CONFIG_STORE_HEADER_SIZE) {
@@ -63,7 +134,11 @@ int od_cfg_index_build(void)
 
     /* `data_len - 2` keeps the trailing CRC-16 out of the walk; reading an id out of the CRC is
      * how a walk invents a packet that was never written. */
-    while (off + 2u + OD_CFG_TLV_CRC_LEN <= data_len && s_count < OD_CFG_INDEX_MAX) {
+    while (off + 2u + OD_CFG_TLV_CRC_LEN <= data_len
+#if !OD_CAP_PANEL_CANDIDATES
+           && s_count < OD_CFG_INDEX_MAX
+#endif
+    ) {
         uint8_t  ph[4];
         uint8_t  b2[2] = { 0u, 0u };
         uint16_t bsz;
@@ -89,6 +164,9 @@ int od_cfg_index_build(void)
             case OD_PKT_ACTION_TABLE:
 #if OD_CFG_INDEX_CONTROLLER
             case OD_PKT_DISPLAY_CONTROLLER:
+#endif
+#if OD_CAP_PANEL_CANDIDATES
+            case OD_PKT_DISPLAY_ALT:
 #endif
                 break;
             default:
@@ -120,7 +198,23 @@ int od_cfg_index_build(void)
         if (off + hdr_sz + bsz > data_len - OD_CFG_TLV_CRC_LEN) {
             break;      /* body would run into the CRC tail */
         }
+#if OD_CAP_PANEL_CANDIDATES
+        if (ph[1] == OD_PKT_DISPLAY_ALT) {
+            if (!index_alt(off + hdr_sz, bsz)) {
+                break;
+            }
+            record = false;
+        }
+        if (s_count == OD_CFG_INDEX_MAX) {
+            record = false;
+        }
+#endif
         if (record && bsz > 0u) {
+#if OD_CAP_PANEL_CANDIDATES
+            if (s_count + s_alt_count == OD_CFG_INDEX_MAX) {
+                drop_alt(s_index[OD_CFG_INDEX_MAX - s_alt_count].instance);
+            }
+#endif
             /* Identity comes from the body -- see the note in the header. */
             (void)read_payload(off + hdr_sz, b2, bsz >= 2u ? 2u : 1u);
             s_index[s_count].type     = ph[1];
@@ -133,6 +227,12 @@ int od_cfg_index_build(void)
         off += hdr_sz + bsz;
     }
 
+#if OD_CAP_PANEL_CANDIDATES
+    /* An interrupted walk cannot establish that an alternate set is complete. */
+    if (off + OD_CFG_TLV_CRC_LEN != data_len) {
+        s_alt_count = 0u;
+    }
+#endif
     if (s_count == OD_CFG_INDEX_MAX) {
         /* The walk stops when the index fills, and the drive packets sort last, so a full
          * index is indistinguishable from a device with no drive data unless it says so. */
@@ -148,6 +248,27 @@ const od_cfg_entry_t *od_cfg_index_entry(int i)
 {
     return (i >= 0 && i < (int)s_count) ? &s_index[i] : NULL;
 }
+
+#if OD_CAP_PANEL_CANDIDATES
+const od_cfg_entry_t *od_cfg_alt_entry(uint8_t instance, int i)
+{
+    if (i < 0 || i >= s_alt_count || !od_cfg_index_current() || alt_dropped(instance)) {
+        return NULL;
+    }
+    const od_cfg_entry_t *e = &s_index[OD_CFG_INDEX_MAX - 1u - (unsigned)i];
+    return e->instance == instance ? e : NULL;
+}
+
+int od_cfg_alt_slot_limit(uint8_t instance)
+{
+    for (int i = 0; i < s_alt_count; ++i) {
+        if (od_cfg_alt_entry(instance, i) != NULL) {
+            return s_alt_count;
+        }
+    }
+    return 0;
+}
+#endif
 
 const od_cfg_entry_t *od_cfg_find(uint8_t type, uint8_t nth)
 {
@@ -243,4 +364,47 @@ void od_cfg_gray4_code_map(uint8_t instance, uint16_t panel_ic, uint8_t out[4])
         }
         return;
     }
+}
+
+uint32_t od_cfg_frame_identity(const struct DisplayConfig *d)
+{
+    uint16_t width = 0u;
+    uint16_t stride = 0u;
+    uint8_t map[4] = { 0u, 0u, 0u, 0u };
+
+    if (d->frame_split == OD_FRAME_SPLIT_HALVES) {
+        width = d->part_width != 0u ? d->part_width : d->pixel_width / 2u;
+        stride = d->part_stride != 0u ? d->part_stride : width;
+    }
+    if (d->color_scheme == OD_COLOR_SCHEME_GRAY4) {
+        od_cfg_gray4_code_map(d->instance_number, d->panel_ic_type, map);
+    } else if (d->color_scheme == OD_COLOR_SCHEME_BWRY) {
+        struct DisplayPanelHead head;
+
+        map[1] = 1u;
+        map[2] = 2u;
+        map[3] = 3u;
+        if (od_cfg_index_build() >= 0) {
+            for (int i = 0; i < s_count; i++) {
+                const od_cfg_entry_t *e = &s_index[i];
+
+                if (e->type == OD_PKT_DISPLAY_PANEL && e->instance == d->instance_number) {
+                    if (od_cfg_read(e, 0u, (uint8_t *)&head, sizeof head) == sizeof head) {
+                        memcpy(map, head.code_map, sizeof map);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    const uint8_t identity[] = {
+        (uint8_t)d->pixel_width, (uint8_t)(d->pixel_width >> 8),
+        (uint8_t)d->pixel_height, (uint8_t)(d->pixel_height >> 8),
+        (uint8_t)width, (uint8_t)(width >> 8), (uint8_t)stride, (uint8_t)(stride >> 8),
+        d->color_scheme, d->frame_split, d->frame_scan, d->plane_invert, d->pixel_pack, d->row_order,
+        (uint8_t)((map[0] & 3u) | ((map[1] & 3u) << 2) | ((map[2] & 3u) << 4) | ((map[3] & 3u) << 6)),
+    };
+
+    _Static_assert(sizeof identity == 15u, "ODF identity size");
+    return od_config_store_crc32_update(0u, identity, sizeof identity);
 }

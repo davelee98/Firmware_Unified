@@ -4,7 +4,8 @@
  * before authentication; every one of these runs on it at boot or at the next START.
  *
  * Input: [ctl:1][temp:1][payload...]. ctl bits pick the display geometry/scheme and whether the
- * overwrite runs; temp is the reading the drive temp policy sees (0x7F = none).
+ * overwrite runs; bit 5 selects the alternate drive view when available. temp is the reading the
+ * drive temp policy sees (0x7F = none).
  *
  * od_epd streams each sequence from the stored record, so every input is also driven with the
  * medium misbehaving under the walk: a read error from the k-th NVS read on (every k the clean
@@ -14,6 +15,7 @@
  *
  * Oracles beyond ASan/UBSan (abort() = finding):
  *   - od_cfg_index entries equal the packets od_config_tlv_walk delivers (first 32);
+ *   - each alternate panel, mode or LUT entry is bounded by a wrapper the walk delivers;
  *   - a config write while a pass is paused is refused with OD_CONFIG_STORE_BUSY, and once the
  *     pass is over (finished, failed or slept) a write is never refused;
  *   - whatever is stored (corrupt, truncated, unwalkable), a new config write succeeds and
@@ -36,7 +38,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);
 
 void od_action_app_led(uint8_t colour, uint8_t brightness) { (void)colour; (void)brightness; }
 void od_action_app_led_stop(void) {}
-void od_action_app_display_slot(uint8_t slot) { (void)slot; }
+bool od_action_app_display_slot(uint8_t slot) { (void)slot; return false; }
+bool od_action_app_display_busy(void) { return false; }
+uint32_t od_action_app_lock(void) { return 0u; }
+void od_action_app_unlock(uint32_t key) { (void)key; }
+void od_action_app_invalidate(bool reset_slideshow) { (void)reset_slideshow; }
 void od_action_app_buzzer(uint8_t melody) { (void)melody; }
 bool od_action_app_has_buzzer(void) { return true; }
 static int8_t s_temp;
@@ -51,6 +57,9 @@ typedef struct {
     pkt_t          p[OD_CFG_INDEX_MAX];
     unsigned       n;
     const uint8_t *base;
+#if OD_CAP_PANEL_CANDIDATES
+    const od_cfg_entry_t *alt[OD_CFG_INDEX_MAX];
+#endif
 } walk_t;
 
 static bool walk_cb(void *ctx, uint8_t id, od_span_t body)
@@ -64,6 +73,21 @@ static bool walk_cb(void *ctx, uint8_t id, od_span_t body)
         w->p[w->n].len = (uint16_t)body.n;
         w->n++;
     }
+#if OD_CAP_PANEL_CANDIDATES
+    if (id == OD_PKT_DISPLAY_ALT) {
+        const size_t start = (size_t)(body.p - w->base);
+        const size_t end = start + body.n;
+
+        for (unsigned i = 0; i < OD_CFG_INDEX_MAX; i++) {
+            const od_cfg_entry_t *e = w->alt[i];
+
+            if (e != NULL && e->offset >= start + sizeof(struct DisplayAltHead) &&
+                e->offset < end && (size_t)e->offset + e->len <= end) {
+                w->alt[i] = NULL;
+            }
+        }
+    }
+#endif
     return true;
 }
 
@@ -74,6 +98,23 @@ static void check_index(const uint8_t *payload, size_t n)
 
     memset(&w, 0, sizeof w);
     w.base = payload;
+#if OD_CAP_PANEL_CANDIDATES
+    for (unsigned instance = 0; instance <= UINT8_MAX; instance++) {
+        const int limit = od_cfg_alt_slot_limit((uint8_t)instance);
+
+        for (int i = 0; i < limit; i++) {
+            const od_cfg_entry_t *e = od_cfg_alt_entry((uint8_t)instance, i);
+
+            if (e != NULL) {
+                if (e->type != OD_PKT_DISPLAY_PANEL && e->type != OD_PKT_DISPLAY_MODE &&
+                    e->type != OD_PKT_DISPLAY_LUT) {
+                    abort();
+                }
+                w.alt[i] = e;
+            }
+        }
+    }
+#endif
     (void)od_config_tlv_walk(od_span_make(payload, n), walk_cb, &w, NULL, NULL);
     if (count < 0 || (unsigned)count != w.n) {
         abort();
@@ -84,6 +125,13 @@ static void check_index(const uint8_t *payload, size_t n)
             abort();
         }
     }
+#if OD_CAP_PANEL_CANDIDATES
+    for (unsigned i = 0; i < OD_CFG_INDEX_MAX; i++) {
+        if (w.alt[i] != NULL) {
+            abort();
+        }
+    }
+#endif
 }
 
 enum { AT_PAUSE_NONE, AT_PAUSE_SAVE, AT_PAUSE_CLEAR, AT_PAUSE_TRUNCATE, AT_PAUSE_SWAP,
@@ -132,7 +180,11 @@ static void drive(uint8_t ctl, int8_t temp, unsigned pause_what)
 
     fx_bus_clear();
     fx_busy_level = (ctl & 0x40u) ? 1 : -1;
+#if OD_CAP_PANEL_CANDIDATES
+    if (!od_epd_cfg_load_for_drive(&d, &FX_BUS, (ctl & 0x20u) != 0u)) {
+#else
     if (!od_epd_cfg_load(&d, &FX_BUS)) {
+#endif
         return;
     }
     const uint8_t modes = od_epd_cfg_mode_count();
@@ -173,7 +225,7 @@ static void actions(int8_t temp)
     uint32_t now = 1000u;
 
     s_temp = temp;
-    od_action_reload();
+    od_action_reload(now);
     for (uint8_t t = 1u; t <= 7u; t++) {
         od_action_trigger(t, 0u);
         for (int i = 0; i < 12; i++) {
