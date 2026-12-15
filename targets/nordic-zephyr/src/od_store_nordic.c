@@ -25,6 +25,7 @@
 	!OD_CAP_STORE_INITIALIZE || OD_IMGSTORE_GROUPS
 #error "the qualified Nordic stores need reset, adopt, initialize, write, erase, display and contexts"
 #endif
+#include "od_module_mark.h"
 #include "od_rail.h"
 #include "od_store_adopt.h"
 #include "od_store_display.h"
@@ -212,33 +213,6 @@ static bool filled(const uint8_t *p, uint32_t n, uint8_t v)
 	return true;
 }
 
-/* JEDEC bytes, then the unique ID twice (4Bh and four dummy bytes, P25Q16H section 10.41), on
- * the module bus the caller has open with the part awake. */
-static bool module_read_ids(uint8_t jedec[3], uint8_t uid[16])
-{
-	static const uint8_t uid_cmd[5] = { 0x4Bu, 0u, 0u, 0u, 0u };
-	const uint8_t jedec_cmd = 0x9Fu;
-	uint8_t again[16];
-
-	return od_hal_spi_xfer(&jedec_cmd, 1u, jedec, 3u) == OD_HAL_SPI_OK
-	       && od_hal_spi_xfer(uid_cmd, sizeof uid_cmd, uid, 16u) == OD_HAL_SPI_OK
-	       && od_hal_spi_xfer(uid_cmd, sizeof uid_cmd, again, sizeof again) == OD_HAL_SPI_OK
-	       && memcmp(uid, again, sizeof again) == 0 && !filled(uid, 16u, 0x00u)
-	       && !filled(uid, 16u, 0xFFu);
-}
-
-/* The medium identity a mark names (protocol 13.5): the JEDEC bytes, then the 16-byte unique ID
- * folded into the 13 bytes left, its last three bytes XORed onto its first three. */
-static void medium_of(const uint8_t jedec[3], const uint8_t uid[16],
-		      uint8_t out[OD_STORE_MARK_ID_SIZE])
-{
-	memcpy(out, jedec, 3u);
-	memcpy(&out[3], uid, OD_STORE_MARK_ID_SIZE - 3u);
-	for (unsigned i = 0u; i < 3u; i++) {
-		out[3u + i] ^= uid[OD_STORE_MARK_ID_SIZE - 3u + i];
-	}
-}
-
 /* Mark pages 1 to 15 of the format sector, read now: the module singleton, the bound U5 device or
  * the open carrier session. False on a failed read. */
 static bool marks_read(bool module, od_store_mark_log_t *log)
@@ -264,7 +238,7 @@ static bool marks_live(bool module, const uint8_t jedec[3], const uint8_t uid[16
 	uint8_t device[OD_STORE_MARK_ID_SIZE];
 	uint8_t medium[OD_STORE_MARK_ID_SIZE];
 
-	medium_of(jedec, uid, medium);
+	od_nor_mark_medium(jedec, uid, medium);
 	od_store_mark_device(device);
 	if (!marks_read(module, &log)) {
 		memset(out, 0, sizeof *out);
@@ -361,7 +335,7 @@ bool od_store_nordic_mount(const od_hal_spi_pins_t *pins, uint32_t identity_crc,
 		nor = *od_flash_nor_info();
 		inspected = OD_IMGSTORE_INSPECT_COMPATIBLE;
 #if QUALIFIED
-		uid_valid = od_flash_nor_read(0u, prefix, sizeof prefix) && module_read_ids(ids, uid);
+		uid_valid = od_flash_nor_read(0u, prefix, sizeof prefix) && od_module_mark_ids(ids, uid);
 #endif
 	} else if (frame_bytes != 0u && od_flash_nor_init(pins, &nor)) {
 		/* JEDEC and the prefix only; od_flash_nor_deinit() puts the part back to sleep. */
@@ -371,7 +345,7 @@ bool od_store_nordic_mount(const od_hal_spi_pins_t *pins, uint32_t identity_crc,
 							      &geometry);
 		}
 #if QUALIFIED
-		uid_valid = module_read_ids(ids, uid);
+		uid_valid = od_module_mark_ids(ids, uid);
 #endif
 		od_flash_nor_deinit();
 	}
@@ -860,7 +834,7 @@ static bool module_reprove(void)
 	uint8_t prefix[OD_IMGSTORE_PREFIX_SIZE];
 
 	od_flash_store_wake();
-	if (!od_flash_store_awake() || !od_imgstore_status()->mounted || !module_read_ids(jedec, uid)
+	if (!od_flash_store_awake() || !od_imgstore_status()->mounted || !od_module_mark_ids(jedec, uid)
 	    || memcmp(jedec, s_module.jedec, sizeof jedec) != 0
 	    || memcmp(uid, s_module.uid, sizeof uid) != 0
 	    || !od_flash_nor_read(0u, prefix, sizeof prefix)
@@ -880,7 +854,7 @@ static void module_requalify(void)
 	bool ok;
 
 	od_flash_store_wake();
-	ok = od_flash_store_awake() && module_read_ids(jedec, uid)
+	ok = od_flash_store_awake() && od_module_mark_ids(jedec, uid)
 	     && memcmp(jedec, s_module.jedec, sizeof jedec) == 0
 	     && od_flash_nor_read(0u, prefix, sizeof prefix)
 	     && od_imgstore_decode_prefix(od_span_make(prefix, sizeof prefix), MODULE_BYTES,
@@ -1485,7 +1459,7 @@ uint8_t od_store_initialize_app_open(const od_store_binding_t *binding, uint64_t
 		return init_drop() ? err : OD_ERR_STORE_STALE;
 	}
 	memset(out, 0, sizeof *out);
-	medium_of(module ? s_module.jedec : s_carrier.jedec, module ? s_module.uid : s_carrier.uid,
+	od_nor_mark_medium(module ? s_module.jedec : s_carrier.jedec, module ? s_module.uid : s_carrier.uid,
 		  out->medium);
 	out->bind = od_store_mark_bind_raw(prefix, 0u, module ? MODULE_BYTES : CARRIER_BYTES);
 	s_lease.reserved = next_proof();
@@ -1983,7 +1957,7 @@ bool od_store_reset_app_open(const od_store_binding_t *binding, uint32_t *region
 	}
 	if (binding->id == OD_STORE_NORDIC_MODULE_ID) {
 		s_reset_pinned = OD_STORE_NORDIC_MODULE_ID;
-		if (!module_reach(&info) || info.size_bytes != MODULE_BYTES || !module_read_ids(jedec, uid)
+		if (!module_reach(&info) || info.size_bytes != MODULE_BYTES || !od_module_mark_ids(jedec, uid)
 		    || jedec[0] != info.manufacturer || jedec[1] != info.mem_type
 		    || jedec[2] != info.capacity_code) {
 			reset_unpin();

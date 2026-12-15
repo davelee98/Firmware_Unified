@@ -583,7 +583,7 @@ add_test(NAME silabs_drive_mode COMMAND od_silabs_drive_mode_test)
 
 # Slot-command replies with each NOR profile, using the production raw backend and target hooks.
 foreach(target IN ITEMS silabs nordic nordic_no_report nordic_recovery nordic_adopt_ordered
-                       nordic_erase nordic_actions)
+                       nordic_erase nordic_actions nordic_owner)
     set(flash_test od_flash_cmd_${target}_test)
     add_executable(${flash_test}
         flash_cmd_test.c
@@ -654,6 +654,11 @@ foreach(target IN ITEMS silabs nordic nordic_no_report nordic_recovery nordic_ad
         endif()
         if(target STREQUAL "nordic_adopt_ordered")
             target_compile_definitions(${flash_test} PRIVATE OD_STORE_ORDERED_NAV=1)
+        endif()
+        # The production nRF52840 build's owner rule on the module flash.
+        if(target STREQUAL "nordic_owner")
+            target_sources(${flash_test} PRIVATE ../../targets/nordic-zephyr/src/od_module_mark.c)
+            target_compile_definitions(${flash_test} PRIVATE OD_STORE_LEGACY_OWNER=1)
         endif()
         # The qualified test build's wiring of the action runner into the display queue and the
         # config-write remount; the store adapter and the runner are faked.
@@ -733,6 +738,7 @@ add_executable(od_nordic_store_qualified_test nordic_store_qualified_test.c od_l
     ../../targets/nordic-zephyr/src/od_carrier_nor.c
     ../../targets/nordic-zephyr/src/od_carrier_pins.c
     ../../targets/nordic-zephyr/src/od_store_nordic.c
+    ../../targets/nordic-zephyr/src/od_module_mark.c
     ../../shared/core/od_store_adopt.c
     ../../shared/core/od_store_mark.c
     ../../shared/core/od_store_reset.c
@@ -759,6 +765,7 @@ add_executable(od_nordic_initialize_test nordic_initialize_test.c od_log_test_st
     ../../targets/nordic-zephyr/src/od_carrier_nor.c
     ../../targets/nordic-zephyr/src/od_carrier_pins.c
     ../../targets/nordic-zephyr/src/od_store_nordic.c
+    ../../targets/nordic-zephyr/src/od_module_mark.c
     ../../shared/core/od_store_adopt.c
     ../../shared/core/od_store_registry.c
     ../../shared/core/od_store_mark.c
@@ -786,6 +793,7 @@ add_executable(od_nordic_slideshow_test nordic_slideshow_test.c od_log_test_stub
     ../../targets/nordic-zephyr/src/od_carrier_nor.c
     ../../targets/nordic-zephyr/src/od_carrier_pins.c
     ../../targets/nordic-zephyr/src/od_store_nordic.c
+    ../../targets/nordic-zephyr/src/od_module_mark.c
     ../../targets/nordic-zephyr/src/od_ab_record.c
     ../../targets/nordic-zephyr/src/od_hal_nvs_records.c
     ../../targets/nordic-zephyr/src/od_action_app_nordic.c
@@ -2114,7 +2122,7 @@ add_test(NAME esp32_raw_slideshow_open_failure COMMAND od_esp32_panel_candidates
 add_test(NAME esp32_raw_action_timer COMMAND od_esp32_panel_candidates_1_test raw-action-timer)
 
 foreach(sd_test_target IN ITEMS od_esp32_sd_test od_esp32_sd_octal_test od_esp32_sd_guard_test
-                               od_esp32_sd_coexistence_test)
+                               od_esp32_sd_coexistence_test od_esp32_sd_owner_test)
     add_executable(${sd_test_target} esp32_sd_test.cpp fake_esp32/fake_esp32.c
         ../../targets/esp32-idf/src/config_parser.cpp
         ../../targets/esp32-idf/src/od_display_esp.cpp
@@ -2132,7 +2140,11 @@ foreach(sd_test_target IN ITEMS od_esp32_sd_test od_esp32_sd_octal_test od_esp32
     target_link_options(${sd_test_target} PRIVATE -Wl,--gc-sections -Wl,--wrap=spi_bus_free)
 endforeach()
 target_compile_definitions(od_esp32_sd_octal_test PRIVATE CONFIG_SPIRAM_MODE_OCT=1)
-target_compile_definitions(od_esp32_sd_guard_test PRIVATE OD_SD_TRANSACTION_GUARD=1)
+target_compile_definitions(od_esp32_sd_guard_test PRIVATE OD_SD_TRANSACTION_GUARD=1 OD_STORE_LEGACY_OWNER=1)
+# The production disk layer with the legacy owner rule.
+target_compile_definitions(od_esp32_sd_owner_test PRIVATE OD_STORE_LEGACY_OWNER=1)
+add_test(NAME esp32_sd_mark_read COMMAND od_esp32_sd_owner_test mark_read)
+add_test(NAME esp32_sd_guard_mark_read COMMAND od_esp32_sd_guard_test mark_read)
 target_compile_definitions(od_esp32_sd_coexistence_test PRIVATE OD_ESP32_STORE_COEXISTENCE=1)
 add_test(NAME esp32_sd_detect_coexistence COMMAND od_esp32_sd_coexistence_test detect)
 add_test(NAME esp32_sd_records COMMAND od_esp32_sd_test records)
@@ -2304,6 +2316,10 @@ foreach(card_test IN ITEMS ordered_mixed ordered_shuffle ordered_removal ordered
 endforeach()
 
 od_add_cardstore_test(od_esp32_cardstore_test)
+# Production ESP32 builds enforce ownership marks left by a qualified build.
+target_compile_definitions(od_esp32_cardstore_test PRIVATE OD_STORE_LEGACY_OWNER=1)
+add_test(NAME esp32_cardstore_production_owner_card COMMAND od_esp32_cardstore_test production_owner_card)
+add_test(NAME esp32_cardstore_production_owner_raw COMMAND od_esp32_cardstore_test production_owner_raw)
 od_add_cardstore_test(od_esp32_cardstore_guard_test)
 target_compile_definitions(od_esp32_cardstore_guard_test PRIVATE OD_SD_TRANSACTION_GUARD=1)
 foreach(card_test IN ITEMS guard_transfer_loss guard_erase_loss guard_abort guard_magic_loss)

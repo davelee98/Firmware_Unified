@@ -16,6 +16,8 @@ struct File {
     bool read_only = false;
     bool fail_read = false;
     bool fail_payload_read = false;
+    // A read reaches the disk layer and fails there, as a sector read error does.
+    bool disk_error = false;
 };
 struct Volume {
     std::map<std::string, File> files;
@@ -53,6 +55,12 @@ extern void (*on_write)(const uint8_t *src, size_t len, size_t pos);
 // Called from each od_claim_mode_tick_wait(), as while the panel is being written.
 extern void (*on_tick_wait)();
 extern std::vector<std::string> calls;
+#if OD_STORE_LEGACY_OWNER
+// Mark reads that met a disk error and were rechecked against the card; fail_mark_recheck makes the
+// recheck find another card.
+extern unsigned mark_rechecks;
+extern bool fail_mark_recheck;
+#endif
 #if OD_SD_TRANSACTION_GUARD
 extern bool guard_enabled, guard_unavailable, panel_busy;
 // The panel is powered idle: a qualified mount must not send it to sleep.

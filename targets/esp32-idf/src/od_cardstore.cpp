@@ -19,8 +19,8 @@
 #if OD_CAP_STORE_WRITE
 #include "od_store_write.h"
 #endif
-#if OD_ESP32_STORE_COEXISTENCE && OD_CAP_STORE_INVENTORY
-#include "od_store_qualified_esp.h"
+#if OD_STORE_LEGACY_OWNER
+#include "od_store_mark.h"
 #endif
 
 namespace {
@@ -50,7 +50,7 @@ uint32_t s_changes;
 bool s_cache_valid;
 
 bool read_slot(uint8_t index, od_store_slot_t &slot);
-#if OD_ESP32_STORE_COEXISTENCE && OD_CAP_STORE_INVENTORY
+#if OD_STORE_LEGACY_OWNER
 od_legacy_mark_t open_mark();
 #endif
 
@@ -530,9 +530,10 @@ static bool begin(uint8_t index, uint32_t len, const bool *legacy_protected)
         index >= s_info.slot_count || od_sd_esp_io_failed() || !alloc_file()) {
         goto cleanup;
     }
-#if OD_ESP32_STORE_COEXISTENCE && OD_CAP_STORE_INVENTORY
+#if OD_STORE_LEGACY_OWNER
     if (legacy_protected != nullptr &&
-        (!guarded() || !od_cmd_flash_owner_allows(open_mark(), *legacy_protected) || !current_card())) {
+        ((od_sd_esp_guard_available() && !guarded()) ||
+         !od_cmd_flash_owner_allows(open_mark(), *legacy_protected) || !current_card())) {
         goto cleanup;
     }
 #else
@@ -664,7 +665,7 @@ bool od_cardstore_read(uint8_t index, uint32_t offset, uint8_t *dst, uint32_t le
     return ok;
 }
 
-#if OD_ESP32_STORE_COEXISTENCE && OD_CAP_STORE_INVENTORY
+#if OD_STORE_LEGACY_OWNER
 namespace {
 struct MarkPath {
     char name[2u + sizeof OD_STORE_MARK_FILE];
@@ -676,12 +677,8 @@ struct MarkPath {
     }
 };
 
-// The open card's mark file: 1 with its bytes, 0 when there is none or it is not exactly one
-// mark long, -1 when it cannot be read. Uses the shared FIL, so only with no file open.
-int read_mark(uint8_t (&out)[OD_STORE_MARK_SIZE])
+int read_mark_file(const MarkPath &path, uint8_t (&out)[OD_STORE_MARK_SIZE])
 {
-    if (s_drive == nullptr || !current_card() || !alloc_file()) return -1;
-    const MarkPath path;
     FILINFO entry;
     const FRESULT stat = f_stat(path.name, &entry);
     if (!current_card()) return -1;
@@ -694,7 +691,20 @@ int read_mark(uint8_t (&out)[OD_STORE_MARK_SIZE])
     return read && closed == FR_OK && !od_sd_esp_io_failed() && current_card() ? 1 : -1;
 }
 
-// The mounted card as qualified evidence: its card ID, size and the layout it is read under.
+// The open card's mark file: 1 with its bytes, 0 when there is none or it is not exactly one
+// mark long, -1 when it cannot be read. A disk error during the read loses the mount unless the
+// card is proven to be the same one. Uses the shared FIL, so only with no file open.
+int read_mark(uint8_t (&out)[OD_STORE_MARK_SIZE])
+{
+    if (s_drive == nullptr || !current_card() || !alloc_file()) return -1;
+    const MarkPath path;
+    od_sd_esp_mark_read_begin();
+    const int found = read_mark_file(path, out);
+    bool disk_error;
+    return od_sd_esp_mark_read_end(disk_error) && !disk_error ? found : -1;
+}
+
+// The mounted card as ownership evidence: its card ID, size and the layout it is read under.
 // The FAT serial is part of the layout, so a reformatted card is a different layout.
 bool describe(od_cardstore_medium &out)
 {
@@ -722,10 +732,48 @@ od_legacy_mark_t open_mark()
     uint8_t mark[OD_STORE_MARK_SIZE];
     if (!describe(medium) || !medium.compatible) return OD_LEGACY_MARK_UNPROVEN;
     const int found = read_mark(mark);
-    if (s_file_close_failed || !current_card()) return OD_LEGACY_MARK_UNPROVEN;
-    return found < 0 ? OD_LEGACY_MARK_UNREADABLE
-                     : od_store_qualified_esp_card_mounted(medium, found == 1 ? mark : nullptr);
+    if (s_file_close_failed || od_sd_esp_io_failed() || !current_card()) return OD_LEGACY_MARK_UNPROVEN;
+    if (found < 0) return OD_LEGACY_MARK_UNREADABLE;
+    return od_cardstore_mark_nonce(medium.id, medium.capacity, medium.serial,
+                                   found == 1 ? mark : nullptr) != 0u
+               ? OD_LEGACY_MARK_ADOPTED : OD_LEGACY_MARK_UNADOPTED;
 }
+} // namespace
+
+uint64_t od_cardstore_mark_nonce(const uint8_t (&id)[16], uint64_t capacity, uint32_t serial,
+                                 const uint8_t *file)
+{
+    od_store_mark_t mark;
+    uint8_t device[OD_STORE_MARK_ID_SIZE];
+    if (file == nullptr || !od_store_mark_file(file, OD_STORE_MARK_SIZE, &mark)) return 0u;
+    od_store_mark_device(device);
+    return od_store_mark_adopted(&mark, device, id, od_store_mark_bind_sd(capacity, serial));
+}
+
+od_legacy_mark_t od_cardstore_legacy_mark(bool erase)
+{
+    if (od_cardstore_storing()) return OD_LEGACY_MARK_UNPROVEN;
+    if (erase) {
+        // The command owns a wake through the erase. Keep this mount, guarded where the socket
+        // has the guard, through the mutation.
+        if (s_access == 0u || !open_card(od_sd_mount_intent::Modify) ||
+            (od_sd_esp_guard_available() && !guarded()) || !s_info.mounted) {
+            return OD_LEGACY_MARK_UNPROVEN;
+        }
+        return open_mark();
+    }
+    Access access;
+    return access.mounted() ? open_mark() : OD_LEGACY_MARK_UNPROVEN;
+}
+
+bool od_cardstore_begin_legacy(uint8_t index, uint32_t len, bool was_protected)
+{
+    return begin(index, len, &was_protected);
+}
+#endif
+
+#if OD_ESP32_STORE_COEXISTENCE && OD_CAP_STORE_INVENTORY
+namespace {
 
 // Set while the open card is closed for a panel handoff. Any later mount must be the same card,
 // by card ID, size and FAT serial; a different one breaks the hold for good.
@@ -742,25 +790,6 @@ bool same_held_card()
            now.layout == s_held_medium.layout;
 }
 } // namespace
-
-od_legacy_mark_t od_cardstore_legacy_mark(bool erase)
-{
-    if (od_cardstore_storing()) return OD_LEGACY_MARK_UNPROVEN;
-    if (erase) {
-        // The command owns a wake through the erase. Keep this guarded mount through mutation.
-        if (s_access == 0u || !open_card(od_sd_mount_intent::Modify) || !guarded() || !s_info.mounted) {
-            return OD_LEGACY_MARK_UNPROVEN;
-        }
-        return open_mark();
-    }
-    Access access;
-    return access.mounted() ? open_mark() : OD_LEGACY_MARK_UNPROVEN;
-}
-
-bool od_cardstore_begin_legacy(uint8_t index, uint32_t len, bool was_protected)
-{
-    return begin(index, len, &was_protected);
-}
 
 od_cardstore_open od_cardstore_medium_open(od_sd_mount_intent intent, od_cardstore_medium &out)
 {

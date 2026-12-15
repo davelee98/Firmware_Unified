@@ -200,6 +200,8 @@ if(CONFIG_OD_PLATFORM_NRF52840)
     # The module's QSPI flash. The nRF54 boards have no flash wired to this path.
     OD_CAP_IMGSTORE=1
     OD_IMGSTORE_WRITE_ONCE_HEADER=1
+    # Legacy slot commands honour an ownership mark a qualified build left on the module flash.
+    OD_STORE_LEGACY_OWNER=1
     OD_PLATFORM_NAME=\"nRF52840\"
     OPENDISPLAY_BUILD_ID=\"nrf52840\"
     # READ_IDENT byte 3: one value per MCU family.
@@ -389,6 +391,7 @@ if(CONFIG_OD_PLATFORM_NRF52840)
     ${SRC_DIR}/od_carrier_pins.c
     ${SRC_DIR}/od_hal_spi.c
     ${SRC_DIR}/od_cmd_flash.c
+    ${SRC_DIR}/od_module_mark.c
     ${OD_SHARED_SOURCES_APP_IMGSTORE}
     ${OD_SHARED_SOURCES_HAL_SPI_NOR}
     ${OD_SHARED_SOURCES_APP_FLASH_RAW})

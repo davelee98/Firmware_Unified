@@ -36,6 +36,9 @@
 #include "od_sd_removal_latch.h"
 #endif
 
+// The guard binds the card ID at mount; the legacy owner rule reads it for ownership evidence.
+#define SD_CARD_ID (OD_SD_TRANSACTION_GUARD || OD_STORE_LEGACY_OWNER)
+
 extern struct od_config globalConfig;
 
 namespace {
@@ -69,14 +72,22 @@ struct CardMount {
     bool files_closed = false;
     bool clean = true;
     bool emergency = false;
-#if OD_SD_TRANSACTION_GUARD
+#if SD_CARD_ID
     alignas(4) uint8_t cid[16] = {};
+    bool identified = false;
+#endif
+#if OD_STORE_LEGACY_OWNER
+    // Inside a mark-file read, a disk error marks the read failed instead of ending the mount; the
+    // reader then proves the card again independently (od_sd_esp_mark_read_end()).
+    bool mark_scope = false;
+    bool mark_failed = false;
+#endif
+#if OD_SD_TRANSACTION_GUARD
     uint32_t removal_generation = 0u;
     bool qualified_socket = false;
     bool guarded = false;
     // The removal latch is armed; without one, detect samples and the card ID guard the mount.
     bool latched = false;
-    bool identified = false;
 #endif
 };
 
@@ -103,6 +114,21 @@ void poison(CardMount &mount)
     mount.lost = true;
     mount.io_failed = true;
     s_spi_ready = false;
+}
+
+// A disk error while the card is still reported present: inside a mark read it fails only the
+// read, until od_sd_esp_mark_read_end() proves the card again. False outside one.
+bool mark_read_error(CardMount &mount)
+{
+#if OD_STORE_LEGACY_OWNER
+    if (mount.mark_scope && !mount.lost && !mount.io_failed) {
+        mount.mark_failed = true;
+        return true;
+    }
+#else
+    (void)mount;
+#endif
+    return false;
 }
 
 #if OD_SD_TRANSACTION_GUARD
@@ -367,7 +393,9 @@ DRESULT card_read(BYTE, BYTE *buf, DWORD sector, UINT count)
                         sdmmc_read_sectors(&s_mount->card, buf, sector, step);
 #if OD_SD_TRANSACTION_GUARD
         if (s_mount->guarded) {
-            if (err != ESP_OK || !guard_latch_live(*s_mount)) {
+            const bool live = guard_latch_live(*s_mount);
+            if (err != ESP_OK || !live) {
+                if (live && mark_read_error(*s_mount)) return RES_ERROR;
                 poison(*s_mount);
                 return RES_ERROR;
             }
@@ -378,7 +406,7 @@ DRESULT card_read(BYTE, BYTE *buf, DWORD sector, UINT count)
             err = sdmmc_read_sectors(&s_mount->card, buf, sector, step);
         }
         if (err != ESP_OK) {
-            s_mount->io_failed = true;
+            if (card_detect_lost() || !mark_read_error(*s_mount)) s_mount->io_failed = true;
             return RES_ERROR;
         }
         buf += step * 512u;
@@ -450,8 +478,9 @@ esp_err_t card_command(int device, sdmmc_command_t *cmd)
         const esp_err_t result = sdspi_host_do_transaction(device, cmd);
         // Card initialization probes optional commands. After identity is bound,
         // transaction errors also block any follow-up commands inside the SDK.
-        if (!guard_latch_live(*mount) || (mount->identified && result != ESP_OK)) {
-            poison(*mount);
+        const bool live = guard_latch_live(*mount);
+        if (!live || (mount->identified && result != ESP_OK)) {
+            if (!(live && mark_read_error(*mount))) poison(*mount);
             return result == ESP_OK ? ESP_FAIL : result;
         }
         return result;
@@ -460,7 +489,7 @@ esp_err_t card_command(int device, sdmmc_command_t *cmd)
     return sdspi_host_do_transaction(device, cmd);
 }
 
-#if OD_SD_TRANSACTION_GUARD
+#if SD_CARD_ID
 bool read_cid(CardMount &mount, uint8_t (&cid)[16])
 {
     sdmmc_command_t cmd = {};
@@ -481,7 +510,9 @@ bool read_cid(CardMount &mount, uint8_t (&cid)[16])
     }
     return !all_zero && !all_erased;
 }
+#endif
 
+#if OD_SD_TRANSACTION_GUARD
 bool guard_same_card(CardMount &mount)
 {
     alignas(4) uint8_t observed[16] = {};
@@ -1129,15 +1160,6 @@ bool od_sd_esp_lease_latch_release()
     return true;
 }
 
-bool od_sd_esp_card_identity(uint8_t (&id)[16])
-{
-    if (s_mount == nullptr || !s_mount->identified || s_mount->lost || s_mount->io_failed) {
-        return false;
-    }
-    std::memcpy(id, s_mount->cid, sizeof id);
-    return true;
-}
-
 bool od_sd_esp_recheck_mark_read()
 {
     if (s_mount == nullptr || s_mount->guarded || s_mount->transaction || !s_mount->identified ||
@@ -1150,6 +1172,53 @@ bool od_sd_esp_recheck_mark_read()
         return false;
     }
     s_mount->io_failed = false;
+    return true;
+}
+#endif
+
+#if SD_CARD_ID
+bool od_sd_esp_card_identity(uint8_t (&id)[16])
+{
+    if (s_mount == nullptr || s_mount->lost || s_mount->io_failed) return false;
+#if !OD_SD_TRANSACTION_GUARD
+    // An unguarded mount binds no card ID; read it when ownership is first checked.
+    if (!s_mount->identified && !card_detect_lost()) {
+        s_mount->identified = read_cid(*s_mount, s_mount->cid);
+    }
+#endif
+    if (!s_mount->identified) return false;
+    std::memcpy(id, s_mount->cid, sizeof id);
+    return true;
+}
+#endif
+
+#if OD_STORE_LEGACY_OWNER
+void od_sd_esp_mark_read_begin()
+{
+    if (s_mount == nullptr) return;
+    s_mount->mark_scope = true;
+    s_mount->mark_failed = false;
+}
+
+bool od_sd_esp_mark_read_end(bool &disk_error)
+{
+    disk_error = false;
+    if (s_mount == nullptr) return false;
+    CardMount &mount = *s_mount;
+    mount.mark_scope = false;
+    if (!mount.mark_failed) return !mount.lost && !mount.io_failed;
+    mount.mark_failed = false;
+    disk_error = true;
+    // The card must still be reported present and answer with the ID bound to this mount.
+#if OD_SD_TRANSACTION_GUARD
+    if (mount.guarded) return guard_same_card(mount);
+#endif
+    alignas(4) uint8_t observed[16] = {};
+    if (!mount.identified || card_detect_lost() || !read_cid(mount, observed) ||
+        std::memcmp(observed, mount.cid, sizeof observed) != 0 || card_detect_lost()) {
+        poison(mount);
+        return false;
+    }
     return true;
 }
 #endif

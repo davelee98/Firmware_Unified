@@ -95,6 +95,18 @@
     (!OD_CAP_STORE_INVENTORY || !OD_STORE_FACTORY_RESET || (defined(OD_SEC2) && !OD_SEC2))
 #error "Store adoption requires qualified inventory, physical reset and SEC2"
 #endif
+/* Legacy slot commands refuse a store whose ownership mark names this device, medium and layout
+ * unless the session is the authenticated owner. Production builds set it to honour marks left by
+ * a qualified build on the same controller; it never offers adoption itself. */
+#ifndef OD_STORE_LEGACY_OWNER
+#define OD_STORE_LEGACY_OWNER OD_CAP_STORE_ADOPT
+#endif
+#if OD_CAP_STORE_ADOPT && !OD_STORE_LEGACY_OWNER
+#error "Store adoption requires the legacy owner rule"
+#endif
+#if OD_STORE_LEGACY_OWNER && defined(OD_SEC2) && !OD_SEC2
+#error "The legacy owner rule requires SEC2"
+#endif
 /* Owner-confirmed initialization of board-approved raw regions, with adoption's guarantees. */
 #ifndef OD_CAP_STORE_INITIALIZE
 #define OD_CAP_STORE_INITIALIZE 0

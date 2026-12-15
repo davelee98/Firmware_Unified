@@ -30,17 +30,17 @@ bool od_cardstore_read(uint8_t index, uint32_t offset, uint8_t *dst, uint32_t le
 #define OD_ESP32_STORE_COEXISTENCE 0
 #endif
 
-#if OD_ESP32_STORE_COEXISTENCE && OD_CAP_STORE_INVENTORY
-#include "od_sd_esp.h"
+#if OD_STORE_LEGACY_OWNER
 #include "od_store_adopt.h"
-#include "opendisplay_protocol.h"
 
+/* The mark evidence of the card a legacy command reaches. A mark file that cannot be read gives
+ * UNREADABLE only while the card is proven to be the same one. */
 od_legacy_mark_t od_cardstore_legacy_mark(bool erase);
+/* Legacy upload start: refused unless the mark of the card it writes allows this session. */
 bool od_cardstore_begin_legacy(uint8_t index, uint32_t len, bool was_protected);
 
-/* The inserted card as one qualified store. Open holds the card until close. A non-ReadOnly
- * intent needs a guarded mount, which latches removal and binds the live card ID for every
- * later access; a ReadOnly open only reads. */
+/* The mounted card as ownership evidence: its card ID, size, FAT serial and the layout it is read
+ * under. */
 struct od_cardstore_medium {
     uint8_t id[16];
     uint64_t capacity;
@@ -52,6 +52,18 @@ struct od_cardstore_medium {
     bool compatible;
     bool guarded;
 };
+/* The adopted incarnation a mark file names for this device and medium, or zero. */
+uint64_t od_cardstore_mark_nonce(const uint8_t (&id)[16], uint64_t capacity, uint32_t serial,
+                                 const uint8_t *file);
+#endif
+
+#if OD_ESP32_STORE_COEXISTENCE && OD_CAP_STORE_INVENTORY
+#include "od_sd_esp.h"
+#include "opendisplay_protocol.h"
+
+/* The inserted card as one qualified store. Open holds the card until close. A non-ReadOnly
+ * intent needs a guarded mount, which latches removal and binds the live card ID for every
+ * later access; a ReadOnly open only reads. */
 enum class od_cardstore_open : uint8_t { Ok, Absent, Busy, Failed };
 
 od_cardstore_open od_cardstore_medium_open(od_sd_mount_intent intent, od_cardstore_medium &out);

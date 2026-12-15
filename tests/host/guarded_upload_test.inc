@@ -362,6 +362,21 @@ static void test_upload_typed_preload_withdrawn(void)
         CHECK(s_ops == before && !od_xfer_active() && !raw_owned);
         check_no_panel();
     }
+
+    CASE("a marked START shorter than the five-byte header is malformed, not STORE_REFUSED");
+    for (size_t len = 3u; len < 5u; ++len) {
+        upload_setup(false);
+        CHECK(UPLOAD_COMMAND(CMD_FLASH_PRELOAD, &UPLOAD_OWNER, 0u) == OD_CMD_OK);
+        const unsigned before = s_ops;
+        uint8_t body[13];
+        (void)marked_body(body, false);
+        CHECK(upload_command(CMD_DRIVE_WRITE_START, &UPLOAD_OWNER, od_span_make(body, len), false)
+              == OD_CMD_NACK);
+        UPLOAD_REPLY(0u, 0xffu, 0x85u, OD_ERR_DRIVE_BAD_ARGS, 0u);
+        CHECK(s_ops == before && !od_xfer_active() && !raw_owned);
+        CHECK(od_cmd_flash_take_arm(&UPLOAD_OWNER) == 0);
+        check_no_panel();
+    }
 }
 
 static void test_upload_ordinary_matrix(void)

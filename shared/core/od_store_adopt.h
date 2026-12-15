@@ -3,10 +3,31 @@
 
 #include "od_caps.h"
 
-#if OD_CAP_STORE_ADOPT
+#if OD_STORE_LEGACY_OWNER
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    OD_LEGACY_MARK_UNPROVEN,
+    OD_LEGACY_MARK_UNADOPTED,
+    OD_LEGACY_MARK_ADOPTED,
+    OD_LEGACY_MARK_UNREADABLE,
+} od_legacy_mark_t;
+
+/* Ownership evidence for the selected legacy store. For an erase with storage held,
+ * a removable backend opens the final mount it erases on and reads its mark. */
+od_legacy_mark_t od_store_adopt_app_legacy_mark(bool erase);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* OD_STORE_LEGACY_OWNER */
+
+#if OD_CAP_STORE_ADOPT
 #include "od_store_mark.h"
 #include "od_store_registry.h"
 #if OD_CAP_STORE_INITIALIZE
@@ -23,17 +44,6 @@ extern "C" {
  * the incarnation captured when the request's proof was published. Zero, FORBIDDEN for an
  * unadopted medium, or STALE for another incarnation. Writes nothing. */
 uint8_t od_store_mutation_guard(uint64_t mark_nonce, uint64_t expected_nonce);
-
-typedef enum {
-    OD_LEGACY_MARK_UNPROVEN,
-    OD_LEGACY_MARK_UNADOPTED,
-    OD_LEGACY_MARK_ADOPTED,
-    OD_LEGACY_MARK_UNREADABLE,
-} od_legacy_mark_t;
-
-/* Ownership evidence for the selected legacy store. For an erase with storage held,
- * a removable backend opens the final guarded mount and reads its mark. */
-od_legacy_mark_t od_store_adopt_app_legacy_mark(bool erase);
 
 typedef struct {
     od_store_mark_live_t live;

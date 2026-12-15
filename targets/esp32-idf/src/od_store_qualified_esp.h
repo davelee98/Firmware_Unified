@@ -10,12 +10,6 @@
 bool od_store_qualified_esp_busy();
 /* Cache the fixed partition's ownership evidence on mount. */
 void od_store_qualified_esp_partition_mounted();
-#if OD_CAP_STORE_ADOPT
-#include "od_store_adopt.h"
-struct od_cardstore_medium;
-od_legacy_mark_t od_store_qualified_esp_card_mounted(const od_cardstore_medium &medium,
-                                                    const uint8_t *mark);
-#endif
 
 /* Config reload. A changed socket configuration retires the card's proof. */
 struct FlashConfig;

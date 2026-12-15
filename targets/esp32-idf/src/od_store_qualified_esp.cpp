@@ -135,22 +135,16 @@ bool partition_present()
     return partition() != nullptr;
 }
 
-// The medium a mark names for the partition: the flash part's unique ID, where it has one, then
-// its three JEDEC ID bytes. Internal flash cannot be swapped; the device identity names the chip.
+// The medium a mark names for the partition, and the layout this config reads it under.
 bool raw_evidence(Evidence &out)
 {
-    od_flash_nor_esp_media media;
+    od_store_esp_raw_medium medium;
     out = {};
-    if (!od_flash_nor_esp_probe(&media)) return false;
-    if (media.has_flash_uid) {
-        for (unsigned i = 0; i < 8u; ++i) out.identity[i] = static_cast<uint8_t>(media.flash_uid >> (8u * i));
-    }
-    out.identity[8] = static_cast<uint8_t>(media.jedec_id >> 16);
-    out.identity[9] = static_cast<uint8_t>(media.jedec_id >> 8);
-    out.identity[10] = static_cast<uint8_t>(media.jedec_id);
-    out.capacity = media.capacity;
-    out.start = media.start;
-    out.length = media.length;
+    if (!od_store_esp_raw_probe(medium)) return false;
+    std::memcpy(out.identity, medium.identity, sizeof out.identity);
+    out.capacity = medium.capacity;
+    out.start = medium.start;
+    out.length = medium.length;
     out.compatible = od_store_esp_partition_layout(out.layout);
     return true;
 }
@@ -165,56 +159,26 @@ void card_evidence(const od_cardstore_medium &medium, Evidence &out)
     out.compatible = medium.compatible;
 }
 
-enum class RawMarkRead { LayoutUnreadable, LogUnreadable, Complete };
-
-// Read the partition's marks against its current layout.
-RawMarkRead raw_marks(const Evidence &evidence, od_store_mark_log_t &log, uint32_t &bind)
+od_store_esp_raw_medium raw_medium(const Evidence &evidence)
 {
-    static uint8_t page[OD_STORE_MARK_PAGE_SIZE];
-    const esp_partition_t *part = partition();
-    od_store_mark_log_init(&log);
-    if (part == nullptr || esp_partition_read(part, 0u, page, OD_STORE_MARK_PREFIX_SIZE) != ESP_OK) {
-        return RawMarkRead::LayoutUnreadable;
-    }
-    bind = od_store_mark_bind_raw(page, evidence.start, evidence.length);
-    for (uint8_t i = OD_STORE_MARK_PAGE_FIRST; i <= OD_STORE_MARK_PAGE_LAST; ++i) {
-        if (esp_partition_read(part, static_cast<uint32_t>(i) * OD_STORE_MARK_PAGE_SIZE, page,
-                               sizeof page) != ESP_OK ||
-            !od_store_mark_log_page(&log, i, page)) {
-            return RawMarkRead::LogUnreadable;
-        }
-    }
-    return RawMarkRead::Complete;
+    od_store_esp_raw_medium medium = {};
+    std::memcpy(medium.identity, evidence.identity, sizeof medium.identity);
+    medium.capacity = evidence.capacity;
+    medium.start = evidence.start;
+    medium.length = evidence.length;
+    return medium;
 }
 
+// Read the partition's marks against its current layout.
 od_legacy_mark_t raw_live(const Evidence &evidence, od_store_mark_live_t &out)
 {
-    od_store_mark_log_t log;
-    uint8_t device[OD_STORE_MARK_ID_SIZE];
-    uint32_t bind = 0u;
-    out = {};
-    switch (raw_marks(evidence, log, bind)) {
-    case RawMarkRead::LayoutUnreadable:
-        return OD_LEGACY_MARK_UNPROVEN;
-    case RawMarkRead::LogUnreadable:
-        return OD_LEGACY_MARK_UNREADABLE;
-    case RawMarkRead::Complete:
-        od_store_mark_device(device);
-        od_store_mark_log_live(&log, device, evidence.identity, bind, &out);
-        return out.nonce != 0u ? OD_LEGACY_MARK_ADOPTED : OD_LEGACY_MARK_UNADOPTED;
-    }
-    return OD_LEGACY_MARK_UNPROVEN;
+    return od_store_esp_raw_live(raw_medium(evidence), out);
 }
 
 // The adopted incarnation a card's mark file names for this card, or zero.
 uint64_t card_nonce(const Evidence &evidence, const uint8_t *file)
 {
-    od_store_mark_t mark;
-    uint8_t device[OD_STORE_MARK_ID_SIZE];
-    if (file == nullptr || !od_store_mark_file(file, OD_STORE_MARK_SIZE, &mark)) return 0u;
-    od_store_mark_device(device);
-    return od_store_mark_adopted(&mark, device, evidence.identity,
-                                 od_store_mark_bind_sd(evidence.capacity, evidence.serial));
+    return od_cardstore_mark_nonce(evidence.identity, evidence.capacity, evidence.serial, file);
 }
 
 // The state and flags STORE INFO reports for the cached incarnation.
@@ -445,14 +409,6 @@ void od_store_qualified_esp_partition_mounted()
     if (raw_evidence(evidence) && evidence.compatible) {
         s_locations[kRaw].legacy_mark = raw_live(evidence, live);
     }
-}
-
-od_legacy_mark_t od_store_qualified_esp_card_mounted(const od_cardstore_medium &medium,
-                                                    const uint8_t *mark)
-{
-    Evidence evidence;
-    card_evidence(medium, evidence);
-    return card_nonce(evidence, mark) != 0u ? OD_LEGACY_MARK_ADOPTED : OD_LEGACY_MARK_UNADOPTED;
 }
 
 extern "C" od_legacy_mark_t od_store_adopt_app_legacy_mark(bool erase)
@@ -771,7 +727,8 @@ uint8_t raw_mark(const uint8_t (&mark)[OD_STORE_MARK_SIZE])
     od_store_mark_log_t log;
     uint32_t bind;
     const esp_partition_t *part = partition();
-    if (part == nullptr || raw_marks(s_locations[kRaw].evidence, log, bind) != RawMarkRead::Complete) {
+    if (part == nullptr || od_store_esp_raw_log(raw_medium(s_locations[kRaw].evidence), log, bind) !=
+                               od_store_esp_raw_read::Complete) {
         return held_current() ? OD_ERR_STORE_IO : OD_ERR_STORE_STALE;
     }
     const uint8_t page = od_store_mark_log_next(&log);

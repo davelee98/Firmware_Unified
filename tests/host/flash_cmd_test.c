@@ -47,6 +47,13 @@
 #include "od_store_nordic.h"
 #endif
 #endif
+/* A production nRF52840 build: legacy slot commands honour a mark a qualified build left. */
+#define MODULE_OWNER_TEST (OD_TEST_NORDIC && OD_STORE_LEGACY_OWNER && !OD_CAP_STORE_ADOPT)
+#if MODULE_OWNER_TEST
+#include "od_module_mark.h"
+#include "od_sec2_app.h"
+#include "od_store_mark.h"
+#endif
 
 #define STORE_BYTES (33u * OD_NOR_SECTOR_SIZE)
 
@@ -55,6 +62,12 @@ static bool s_awake;
 static uint32_t s_fail_read = UINT32_MAX;
 static uint32_t s_fail_erase = UINT32_MAX;
 static uint32_t s_capacity = STORE_BYTES;
+#if MODULE_OWNER_TEST
+static const uint8_t s_module_jedec[3] = { 0xEFu, 0x40u, 0x15u };
+static const uint8_t s_module_uid[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+static bool s_module_ids_fail;
+static od_flash_nor_info_t s_nor_info;
+#endif
 #if !OD_TEST_NORDIC
 static unsigned s_fail_program;          /* countdown to the failing program, zero disables */
 static bool s_program_before_failure;
@@ -271,9 +284,20 @@ bool od_flash_nor_init(const od_hal_spi_pins_t *pins, od_flash_nor_info_t *out)
     s_nor_cs = pins->cs;
 #endif
     *out = (od_flash_nor_info_t){ .size_bytes = s_capacity, .present = true };
+#if MODULE_OWNER_TEST
+    out->manufacturer = s_module_jedec[0];
+    out->mem_type = s_module_jedec[1];
+    out->capacity_code = s_module_jedec[2];
+    s_nor_info = *out;
+#endif
     s_awake = true;
     return true;
 }
+
+#if MODULE_OWNER_TEST
+const od_flash_nor_info_t *od_flash_nor_info(void) { return &s_nor_info; }
+void od_sec2_app_uid(uint8_t uid[8]) { memset(uid, 0x42, 8u); }
+#endif
 
 void od_flash_nor_deinit(void) { s_awake = false; }
 
@@ -350,6 +374,15 @@ int od_hal_spi_open(const od_hal_spi_pins_t *pins) { (void)pins; return OD_HAL_S
 void od_hal_spi_close(void) { }
 int od_hal_spi_xfer(const uint8_t *tx, uint32_t tx_len, uint8_t *rx, uint32_t rx_len)
 {
+#if MODULE_OWNER_TEST
+    /* The module's JEDEC ID and unique ID, read for its ownership mark. */
+    if ((tx_len == 1u && *tx == 0x9Fu && rx_len == 3u) ||
+        (tx_len == 5u && *tx == 0x4Bu && rx_len == 16u)) {
+        CHECK(s_awake);
+        memcpy(rx, rx_len == 3u ? s_module_jedec : s_module_uid, rx_len);
+        return s_module_ids_fail ? OD_HAL_SPI_EIO : OD_HAL_SPI_OK;
+    }
+#endif
     (void)rx;
     CHECK(tx_len == 1u && rx_len == 0u);
     CHECK(*tx == 0xABu || *tx == 0xB9u);
@@ -610,6 +643,133 @@ void od_xfer_app_set_displayed_etag(uint32_t etag) { (void)etag; }
         CHECK(s_reply_calls == 1u && s_reply_len == sizeof expected &&           \
               memcmp(s_reply, expected, sizeof expected) == 0);                  \
     } while (0)
+
+#if MODULE_OWNER_TEST
+static void put_module_mark(uint8_t device_tag)
+{
+    od_store_mark_t mark = { .nonce = 0x1112131415161718ull };
+
+    memset(&s_nor[OD_STORE_MARK_PAGE_FIRST * OD_STORE_MARK_PAGE_SIZE], 0xFF,
+           OD_STORE_MARK_PAGES * OD_STORE_MARK_PAGE_SIZE);
+    od_store_mark_device(mark.device);
+    mark.device[15] ^= device_tag;
+    od_nor_mark_medium(s_module_jedec, s_module_uid, mark.medium);
+    mark.bind = od_store_mark_bind_raw(s_nor, 0u, s_capacity);
+    od_store_mark_encode(&mark, &s_nor[OD_STORE_MARK_PAGE_FIRST * OD_STORE_MARK_PAGE_SIZE]);
+}
+
+static bool module_slot_valid(uint8_t slot)
+{
+    od_store_slot_t info;
+    bool valid;
+
+    od_flash_store_wake();
+    valid = od_store_slot(slot, &info) && info.state == OD_SLOT_VALID;
+    od_flash_store_sleep();
+    return valid;
+}
+
+static void module_store_slot(uint8_t slot)
+{
+    od_flash_store_wake();
+    CHECK(od_store_begin(slot, 8u, 2u, OD_COLOR_SCHEME_MONO, 1u, sizeof s_frame));
+    CHECK(od_store_write(s_frame, sizeof s_frame) && od_store_finish(NULL));
+    od_flash_store_sleep();
+}
+
+/* A reply to a sealed session follows the SEC2 record header. */
+#define MODULE_EXPECT(handler, body, result, ...)                                     \
+    do {                                                                            \
+        const uint8_t expected[] = { __VA_ARGS__ };                                  \
+        const size_t offset = s_sealed ? OD_SEC2_D2H_OVERHEAD : 0u;                  \
+        s_reply_calls = 0u;                                                          \
+        CHECK(run(handler, &rp, body) == (result));                                  \
+        CHECK(s_reply_calls == 1u && s_reply_len == offset + sizeof expected &&      \
+              memcmp(s_reply + offset, expected, sizeof expected) == 0);             \
+    } while (0)
+
+static void test_module_owner(od_reply_t rp)
+{
+    uint8_t index = 3u;
+    const od_span_t operand = od_span_make(&index, 1u);
+    od_color_geometry_t geometry;
+
+    CHECK(od_color_direct_geometry(OD_COLOR_SCHEME_MONO, 8u, 2u, &geometry) == OD_COLOR_OK);
+    s_sealed = false;
+    od_flash_store_mount();
+    CHECK(od_store_status()->mounted);
+
+    for (unsigned all = 0u; all < 2u; ++all) {
+        CASE("production refuses legacy slot commands on a store marked for this device");
+        const uint8_t slot = all ? 0xFFu : 3u;
+        module_store_slot(3u);
+        put_module_mark(0u);
+        od_flash_store_mount();
+        index = slot;
+        MODULE_EXPECT(od_cmd_app_flash_erase, operand, OD_CMD_OK, 0, 0x49, RESP_AUTH_REQUIRED);
+        index = 3u;
+        MODULE_EXPECT(od_cmd_app_flash_preload, operand, OD_CMD_OK, 0, 0x4A, RESP_AUTH_REQUIRED);
+        CHECK(od_cmd_flash_take_arm(&rp) == OD_FLASH_ARM_NONE);
+        CHECK(!od_xfer_app_begin_store(3u, &geometry, false) && !od_store_storing());
+        CHECK(module_slot_valid(3u));
+
+        CASE("the authenticated owner keeps legacy slot commands");
+        s_sealed = true;
+        MODULE_EXPECT(od_cmd_app_flash_preload, operand, OD_CMD_OK, 0, 0x4A, 3);
+        CHECK(od_cmd_flash_take_arm(&rp) == 3);
+        index = slot;
+        MODULE_EXPECT(od_cmd_app_flash_erase, operand, OD_CMD_OK, 0, 0x49, slot);
+        CHECK(!module_slot_valid(3u));
+        s_sealed = false;
+    }
+    index = 3u;
+
+    CASE("a mark naming another device or no mark leaves the store open");
+    module_store_slot(3u);
+    put_module_mark(1u);
+    od_flash_store_mount();
+    MODULE_EXPECT(od_cmd_app_flash_preload, operand, OD_CMD_OK, 0, 0x4A, 3);
+    CHECK(od_cmd_flash_take_arm(&rp) == 3);
+    CHECK(od_xfer_app_begin_store(3u, &geometry, false) && od_store_storing());
+    od_store_abort();
+    od_flash_store_sleep();
+    memset(&s_nor[OD_STORE_MARK_PAGE_FIRST * OD_STORE_MARK_PAGE_SIZE], 0xFF,
+           OD_STORE_MARK_PAGES * OD_STORE_MARK_PAGE_SIZE);
+    od_flash_store_mount();
+    MODULE_EXPECT(od_cmd_app_flash_erase, operand, OD_CMD_OK, 0, 0x49, 3);
+
+    CASE("an unreadable mark page admits only the owner");
+    module_store_slot(3u);
+    put_module_mark(1u);
+    s_fail_read = (OD_STORE_MARK_PAGE_FIRST + 1u) * OD_STORE_MARK_PAGE_SIZE;
+    od_flash_store_mount();
+    s_fail_read = UINT32_MAX;
+    MODULE_EXPECT(od_cmd_app_flash_erase, operand, OD_CMD_OK, 0, 0x49, RESP_AUTH_REQUIRED);
+    MODULE_EXPECT(od_cmd_app_flash_preload, operand, OD_CMD_OK, 0, 0x4A, RESP_AUTH_REQUIRED);
+    CHECK(module_slot_valid(3u));
+    s_sealed = true;
+    MODULE_EXPECT(od_cmd_app_flash_erase, operand, OD_CMD_OK, 0, 0x49, 3);
+    s_sealed = false;
+
+    CASE("an unproven module identity refuses even the owner");
+    module_store_slot(3u);
+    put_module_mark(1u);
+    s_module_ids_fail = true;
+    od_flash_store_mount();
+    s_module_ids_fail = false;
+    s_sealed = true;
+    MODULE_EXPECT(od_cmd_app_flash_erase, operand, OD_CMD_NACK, 0xFF, 0x49);
+    MODULE_EXPECT(od_cmd_app_flash_preload, operand, OD_CMD_NACK, 0xFF, 0x4A);
+    CHECK(!od_xfer_app_begin_store(3u, &geometry, true) && module_slot_valid(3u));
+    s_sealed = false;
+
+    memset(&s_nor[OD_STORE_MARK_PAGE_FIRST * OD_STORE_MARK_PAGE_SIZE], 0xFF,
+           OD_STORE_MARK_PAGES * OD_STORE_MARK_PAGE_SIZE);
+    od_flash_store_mount();
+    index = 0xFFu;
+    MODULE_EXPECT(od_cmd_app_flash_erase, operand, OD_CMD_OK, 0, 0x49, 0xFF);
+}
+#endif
 
 static void test_list_digests(od_reply_t rp, const od_hal_spi_pins_t *pins)
 {
@@ -1445,6 +1605,9 @@ int main(void)
 #endif
 #if !OD_TEST_NORDIC
     test_nor_config_selection();
+#endif
+#if MODULE_OWNER_TEST
+    test_module_owner(rp);
 #endif
     return OD_CHECK_REPORT("flash commands");
 }

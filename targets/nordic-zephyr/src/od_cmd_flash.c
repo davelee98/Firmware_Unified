@@ -16,6 +16,11 @@
 #ifdef CONFIG_OD_NORDIC_STORE_REGISTRY
 #include "od_store_nordic.h"
 #endif
+/* Builds with adoption keep the module's mark evidence in od_store_nordic.c. */
+#define MODULE_MARK_HERE (OD_STORE_LEGACY_OWNER && !OD_CAP_STORE_ADOPT)
+#if MODULE_MARK_HERE
+#include "od_module_mark.h"
+#endif
 
 #define NOR_CMD_RELEASE_PD 0xABu
 #define NOR_CMD_POWER_DOWN 0xB9u
@@ -24,6 +29,16 @@
 static const od_hal_spi_pins_t s_pins = { .mosi = 0x14u, .miso = 0x18u, .sck = 0x15u, .cs = 0x19u };
 
 static bool s_awake;
+#if MODULE_MARK_HERE
+/* Read once per mount; the module flash cannot be swapped. */
+static od_legacy_mark_t s_legacy_mark;
+
+od_legacy_mark_t od_store_adopt_app_legacy_mark(bool erase)
+{
+    (void)erase;
+    return od_imgstore_status()->mounted ? s_legacy_mark : OD_LEGACY_MARK_UNPROVEN;
+}
+#endif
 
 void od_flash_store_wake(void)
 {
@@ -75,6 +90,9 @@ void od_flash_store_mount(void)
     const struct DisplayConfig *d;
     od_color_geometry_t g;
 
+#if MODULE_MARK_HERE
+    s_legacy_mark = OD_LEGACY_MARK_UNPROVEN;
+#endif
 #ifdef CONFIG_OD_NORDIC_STORE_QUALIFIED
     /* A config write that keeps the mounted layout keeps the stores' proofs, and with them the
      * ordered slideshow's position. */
@@ -113,6 +131,12 @@ void od_flash_store_mount(void)
     /* mount wakes the part itself and leaves the bus open. */
     if (!od_imgstore_mount(&s_pins, od_cfg_frame_identity(d), g.total_bytes)) {
         od_log_warn("flash: image store not available");
+    }
+#endif
+#if MODULE_MARK_HERE
+    /* The mount left the bus open and the part awake. */
+    if (od_imgstore_status()->mounted) {
+        s_legacy_mark = od_module_mark_legacy();
     }
 #endif
     s_awake = true;

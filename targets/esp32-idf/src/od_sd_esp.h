@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+#include "od_caps.h"
+
 #ifndef OD_SD_TRANSACTION_GUARD
 #define OD_SD_TRANSACTION_GUARD 0
 #endif
@@ -70,10 +72,21 @@ bool od_sd_esp_card_present_now();
 bool od_sd_esp_lease_latch_arm();
 bool od_sd_esp_lease_latch_current();
 bool od_sd_esp_lease_latch_release();
-/* The mounted card's 16 raw CID bytes. False with no usable mount. */
-bool od_sd_esp_card_identity(uint8_t (&id)[16]);
 /* Clear a read error before releasing a read-only mount if the CID can still be verified. */
 bool od_sd_esp_recheck_mark_read();
+#endif
+#if OD_SD_TRANSACTION_GUARD || OD_STORE_LEGACY_OWNER
+/* The mounted card's 16 raw CID bytes. False with no usable mount. Without the transaction guard
+ * the ID is read from the card on first use. */
+bool od_sd_esp_card_identity(uint8_t (&id)[16]);
+#endif
+#if OD_STORE_LEGACY_OWNER
+/* Bracket one read of the ownership mark file. A disk error inside, while the card is still
+ * reported present, fails only that read and sets disk_error. End is true when the mount is
+ * still usable: no disk error reached the read, or the card is still present and answers with
+ * the mount's card ID. Otherwise the mount is lost. */
+void od_sd_esp_mark_read_begin();
+bool od_sd_esp_mark_read_end(bool &disk_error);
 #endif
 bool od_sd_esp_io_failed();
 bool od_sd_esp_mounted_present();

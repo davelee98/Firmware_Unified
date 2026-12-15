@@ -120,12 +120,17 @@ void expect_shutdown(std::initializer_list<ShutdownStep> steps)
     for (const auto step : steps) CHECK(shutdown_trace[index++] == step);
 }
 
+#if OD_SD_TRANSACTION_GUARD || OD_STORE_LEGACY_OWNER
+// The card answers CMD10 with its ID; card_index models a replacement card.
+bool equal_cid, cid_read_fails;
+unsigned card_index, cid_reads;
+#endif
 #if OD_SD_TRANSACTION_GUARD
 bool guard_expected, guard_pin_available, latch_armed, latch_arm_fails;
 bool latch_disarm_fails, latch_disarm_attempted, power_cut_discard;
-bool equal_cid, cid_read_fails, remove_after_cid, swap_after_write;
+bool remove_after_cid, swap_after_write;
 bool swap_during_retry, remove_during_retry, dirty_cleanup;
-unsigned card_index, cid_reads, latch_arms, latch_disarms;
+unsigned latch_arms, latch_disarms;
 unsigned writes_by_card[2];
 size_t last_write_sector;
 uint32_t latch_generation;
@@ -206,14 +211,18 @@ void setup(const uint8_t (&wire)[32] = reterminal_sd)
     fake_esp32_input_level = 0;
     config_save_calls = 0u;
     config_save_error = OD_ERR_CONFIG_WRITE_FAILED;
+#if OD_SD_TRANSACTION_GUARD || OD_STORE_LEGACY_OWNER
+    equal_cid = cid_read_fails = false;
+    card_index = cid_reads = 0u;
+#endif
 #if OD_SD_TRANSACTION_GUARD
     CHECK(!latch_armed);
     guard_expected = latch_arm_fails = false;
     latch_disarm_fails = latch_disarm_attempted = power_cut_discard = false;
     guard_pin_available = true;
-    equal_cid = cid_read_fails = remove_after_cid = swap_after_write = false;
+    remove_after_cid = swap_after_write = false;
     swap_during_retry = remove_during_retry = dirty_cleanup = false;
-    card_index = cid_reads = latch_arms = latch_disarms = 0u;
+    latch_arms = latch_disarms = 0u;
     writes_by_card[0] = writes_by_card[1] = 0u;
     last_write_sector = 0u;
 #endif
@@ -1031,6 +1040,103 @@ void guard_lifecycle()
 }
 #endif
 
+#if OD_STORE_LEGACY_OWNER
+// A mount whose card ID is bound: the guard binds it at mount; an unguarded mount reads it once,
+// when ownership is first checked.
+void mount_for_mark()
+{
+#if OD_SD_TRANSACTION_GUARD
+    mount_guarded(od_sd_mount_intent::Modify);
+#else
+    setup();
+    od_sd_esp_reload();
+    CHECK(od_sd_esp_mount(false) != nullptr && cid_reads == 0u);
+    uint8_t cid[16] = {};
+    CHECK(od_sd_esp_card_identity(cid) && cid_reads == 1u && cid[0] == 0x41u && cid[15] == 0x50u);
+    CHECK(od_sd_esp_card_identity(cid) && cid_reads == 1u);
+#endif
+}
+
+void check_mark_read_lost()
+{
+#if OD_SD_TRANSACTION_GUARD
+    check_poisoned_disk();
+#else
+    BYTE sector[512] = {};
+    uint8_t cid[16] = {};
+    CHECK(od_sd_esp_io_failed() && !od_sd_esp_card_identity(cid));
+    CHECK((disk_ops->status(0) & STA_NOINIT) != 0u && disk_ops->read(0, sector, 2u, 1u) != RES_OK);
+    CHECK(!od_sd_esp_finish());
+#endif
+}
+
+// A sector read error inside a mark read fails only that read while the card is still present
+// and answers with the mount's card ID. Anything else ends the mount as before.
+void mark_read()
+{
+    BYTE sectors[2 * 512] = {};
+    bool disk_error = true;
+
+    mount_for_mark();
+    auto cids = cid_reads;
+    od_sd_esp_mark_read_begin();
+    CHECK(disk_ops->read(0, sectors, 2u, 1u) == RES_OK);
+    CHECK(od_sd_esp_mark_read_end(disk_error) && !disk_error && cid_reads == cids);
+    od_sd_esp_yield();
+
+    mount_for_mark();
+    cids = cid_reads;
+    auto changes = od_sd_esp_card_changes();
+    od_sd_esp_mark_read_begin();
+    sector_error = ESP_ERR_TIMEOUT;
+    sector_faults = 1u;
+    CHECK(disk_ops->read(0, sectors, 2u, 1u) == RES_ERROR);
+    CHECK(!od_sd_esp_io_failed() && disk_ops->status(0) == 0 && od_sd_esp_card_changes() == changes);
+    CHECK(od_sd_esp_mark_read_end(disk_error) && disk_error && cid_reads == cids + 1u);
+    CHECK(!od_sd_esp_io_failed() && disk_ops->read(0, sectors, 2u, 2u) == RES_OK);
+#if OD_SD_TRANSACTION_GUARD
+    CHECK(disk_ops->write(0, sectors, 2u, 1u) == RES_OK && writes_by_card[0] == 1u);
+#endif
+    CHECK(od_sd_esp_finish());
+
+    // Outside the bracket the same error ends the mount.
+    mount_for_mark();
+    sector_error = ESP_ERR_TIMEOUT;
+    sector_faults = 1u;
+    CHECK(disk_ops->read(0, sectors, 2u, 1u) == RES_ERROR && od_sd_esp_io_failed());
+    od_sd_esp_yield();
+
+    // Another card, or no answer, at the recheck: the mount is lost.
+    for (bool silent : {false, true}) {
+        mount_for_mark();
+        changes = od_sd_esp_card_changes();
+        od_sd_esp_mark_read_begin();
+        sector_error = ESP_ERR_TIMEOUT;
+        sector_faults = 1u;
+        CHECK(disk_ops->read(0, sectors, 2u, 1u) == RES_ERROR && !od_sd_esp_io_failed());
+        if (silent) cid_read_fails = true;
+        else card_index = 1u;
+        CHECK(!od_sd_esp_mark_read_end(disk_error) && disk_error);
+        CHECK(od_sd_esp_card_changes() == changes + 1u);
+        check_mark_read_lost();
+    }
+
+    // A removal seen during the read is not confined to it.
+    mount_for_mark();
+    od_sd_esp_mark_read_begin();
+    sector_error = ESP_ERR_TIMEOUT;
+    sector_faults = 1u;
+#if OD_SD_TRANSACTION_GUARD
+    equal_cid = remove_during_retry = true;
+#else
+    pull_on_read = true;
+#endif
+    CHECK(disk_ops->read(0, sectors, 2u, 1u) == RES_ERROR && od_sd_esp_io_failed());
+    CHECK(!od_sd_esp_mark_read_end(disk_error));
+    od_sd_esp_yield();
+}
+#endif
+
 void policy_reload()
 {
     setup();
@@ -1676,10 +1782,12 @@ extern "C" esp_err_t __wrap_spi_bus_free(spi_host_device_t host)
 esp_err_t sdspi_host_do_transaction(int handle, sdmmc_command_t *cmd)
 {
     CHECK(handle == 11);
-#if OD_SD_TRANSACTION_GUARD
+#if OD_SD_TRANSACTION_GUARD || OD_STORE_LEGACY_OWNER
     if (cmd->opcode == MMC_SEND_CID) {
-        CHECK((!guard_expected || latch_armed || !guard_pin_available) &&
-              cmd->data != nullptr && cmd->datalen == 16u);
+#if OD_SD_TRANSACTION_GUARD
+        CHECK(!guard_expected || latch_armed || !guard_pin_available);
+#endif
+        CHECK(cmd->data != nullptr && cmd->datalen == 16u);
         CHECK((cmd->flags & (SCF_CMD_READ | SCF_RSP_R1)) == (SCF_CMD_READ | SCF_RSP_R1));
         ++cid_reads;
         if (cid_read_fails) return ESP_ERR_TIMEOUT;
@@ -1687,10 +1795,12 @@ esp_err_t sdspi_host_do_transaction(int handle, sdmmc_command_t *cmd)
         auto *cid = static_cast<uint8_t *>(cmd->data);
         for (unsigned i = 0; i < 16u; ++i) cid[i] = static_cast<uint8_t>(0x41u + i);
         if (!equal_cid) cid[14] ^= static_cast<uint8_t>(card_index);
+#if OD_SD_TRANSACTION_GUARD
         if (remove_after_cid) {
             remove_after_cid = false;
             remove_and_return();
         }
+#endif
         return ESP_OK;
     }
 #endif
@@ -1887,6 +1997,9 @@ int main(int argc, char **argv)
     else if (std::strcmp(argv[1], "read_retry") == 0) read_retry();
     else if (std::strcmp(argv[1], "policy_reload") == 0) policy_reload();
     else if (std::strcmp(argv[1], "config_clear") == 0) config_clear();
+#if OD_STORE_LEGACY_OWNER
+    else if (std::strcmp(argv[1], "mark_read") == 0) mark_read();
+#endif
 #if OD_SD_TRANSACTION_GUARD
     else if (std::strcmp(argv[1], "guard_replacement") == 0) guard_replacement();
     else if (std::strcmp(argv[1], "guard_edge") == 0) guard_edge();

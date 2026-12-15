@@ -11,6 +11,9 @@
 #include "od_flash_record.h"
 #include "od_slideshow.h"
 #include "od_slideshow_esp.h"
+#if OD_STORE_LEGACY_OWNER
+#include "od_flash_nor_esp.h"
+#endif
 #include "power_latch.h"
 #include "od_watchdog_app.h"
 
@@ -346,7 +349,81 @@ bool od_store_begin(uint8_t index, uint16_t w, uint16_t h, uint8_t scheme,
            od_imgstore_begin(index, w, h, scheme, passes, payload_len);
 }
 
-#if OD_ESP32_STORE_COEXISTENCE && OD_CAP_STORE_INVENTORY
+#if OD_STORE_LEGACY_OWNER
+bool od_store_esp_raw_probe(od_store_esp_raw_medium &out)
+{
+    od_flash_nor_esp_media media;
+    out = {};
+    if (!od_flash_nor_esp_probe(&media)) return false;
+    if (media.has_flash_uid) {
+        for (unsigned i = 0; i < 8u; ++i) out.identity[i] = static_cast<uint8_t>(media.flash_uid >> (8u * i));
+    }
+    out.identity[8] = static_cast<uint8_t>(media.jedec_id >> 16);
+    out.identity[9] = static_cast<uint8_t>(media.jedec_id >> 8);
+    out.identity[10] = static_cast<uint8_t>(media.jedec_id);
+    out.capacity = media.capacity;
+    out.start = media.start;
+    out.length = media.length;
+    return true;
+}
+
+od_store_esp_raw_read od_store_esp_raw_log(const od_store_esp_raw_medium &medium,
+                                           od_store_mark_log_t &log, uint32_t &bind)
+{
+    static uint8_t page[OD_STORE_MARK_PAGE_SIZE];
+    const esp_partition_t *part =
+        esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "spiffs");
+    od_store_mark_log_init(&log);
+    if (part == nullptr || esp_partition_read(part, 0u, page, OD_STORE_MARK_PREFIX_SIZE) != ESP_OK) {
+        return od_store_esp_raw_read::LayoutUnreadable;
+    }
+    bind = od_store_mark_bind_raw(page, medium.start, medium.length);
+    for (uint8_t i = OD_STORE_MARK_PAGE_FIRST; i <= OD_STORE_MARK_PAGE_LAST; ++i) {
+        if (esp_partition_read(part, static_cast<uint32_t>(i) * OD_STORE_MARK_PAGE_SIZE, page,
+                               sizeof page) != ESP_OK ||
+            !od_store_mark_log_page(&log, i, page)) {
+            return od_store_esp_raw_read::LogUnreadable;
+        }
+    }
+    return od_store_esp_raw_read::Complete;
+}
+
+od_legacy_mark_t od_store_esp_raw_live(const od_store_esp_raw_medium &medium,
+                                       od_store_mark_live_t &live)
+{
+    od_store_mark_log_t log;
+    uint8_t device[OD_STORE_MARK_ID_SIZE];
+    uint32_t bind = 0u;
+    live = {};
+    switch (od_store_esp_raw_log(medium, log, bind)) {
+    case od_store_esp_raw_read::LayoutUnreadable:
+        return OD_LEGACY_MARK_UNPROVEN;
+    case od_store_esp_raw_read::LogUnreadable:
+        return OD_LEGACY_MARK_UNREADABLE;
+    case od_store_esp_raw_read::Complete:
+        od_store_mark_device(device);
+        od_store_mark_log_live(&log, device, medium.identity, bind, &live);
+        return live.nonce != 0u ? OD_LEGACY_MARK_ADOPTED : OD_LEGACY_MARK_UNADOPTED;
+    }
+    return OD_LEGACY_MARK_UNPROVEN;
+}
+
+#if !OD_ESP32_STORE_COEXISTENCE
+// Production reads the mark of the store a legacy command reaches at the time of the command.
+extern "C" od_legacy_mark_t od_store_adopt_app_legacy_mark(bool erase)
+{
+    const StoreBackend backend = legacy_backend();
+    if (backend == StoreBackend::Card) return od_cardstore_legacy_mark(erase);
+    od_store_esp_raw_medium medium;
+    od_store_mark_live_t live;
+    if (backend != StoreBackend::Partition || !od_imgstore_status()->mounted ||
+        !od_store_esp_raw_probe(medium)) {
+        return OD_LEGACY_MARK_UNPROVEN;
+    }
+    return od_store_esp_raw_live(medium, live);
+}
+#endif
+
 bool od_store_esp_begin_legacy(uint8_t slot, uint16_t width, uint16_t height, uint8_t scheme,
                                uint32_t len, bool was_protected)
 {

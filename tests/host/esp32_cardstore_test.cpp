@@ -52,6 +52,11 @@
 #include "od_sec2_app.h"
 #include "od_store_qualified_esp.h"
 #endif
+#if OD_STORE_LEGACY_OWNER
+#include "od_flash_nor_esp.h"
+#include "od_sec2_app.h"
+#include "od_store_mark.h"
+#endif
 #include "od_pipe.h"
 #include "od_reply.h"
 #include "od_slideshow.h"
@@ -100,6 +105,10 @@ bool radio_retry;
 // Commands arrive in a protected session: an adopted legacy store refuses PRELOAD otherwise.
 bool session_protected;
 bool no_partition, fail_partition_erase;
+#if OD_STORE_LEGACY_OWNER && !OD_CAP_STORE_DISPLAY
+// The partition's mark pages cannot be read; the probe of the boot flash fails.
+bool fail_mark_page_read, production_probe_fails;
+#endif
 bool fail_partition_payload_read, fail_partition_header_read;
 bool raw_spi_open, upload_touch_suspended;
 unsigned frame_releases, panel_aborts, refresh_attempts;
@@ -1951,7 +1960,8 @@ void erase_read_only()
         for (auto &entry : card.files) {
             if (!entry.second.directory) entry.second.read_only = true;
         }
-        if (fail != 0u) fail_call = call_count + fail;
+        // The ownership mark lookup stats the absent mark file first.
+        if (fail != 0u) fail_call = call_count + fail + 1u;
         if (fail) {
             expect(od_cmd_app_flash_erase, {255}, {255, 0x49});
         } else {
@@ -2113,6 +2123,177 @@ void display_heap()
     idle();
 }
 
+#if OD_STORE_LEGACY_OWNER && !OD_ESP32_STORE_COEXISTENCE
+// The mark a qualified build on this controller left on the card: this device, the card's ID as
+// the fake reports it, and the card's size and FAT serial.
+void put_owner_mark(uint8_t device_tag = 0u)
+{
+    od_store_mark_t mark = {};
+    od_store_mark_device(mark.device);
+    mark.device[15] = device_tag;
+    mark.medium[0] = card.cid;
+    mark.medium[15] = 0x41u;
+    mark.nonce = 0x0102030405060708ull;
+    mark.bind = od_store_mark_bind_sd(card.capacity, card.serial);
+    Bytes bytes(OD_STORE_MARK_SIZE);
+    od_store_mark_encode(&mark, bytes.data());
+    put(OD_STORE_MARK_FILE, bytes);
+}
+
+// Production firmware enforces a mark left by a qualified build: only the claimed device's
+// protected session may change the card through the legacy commands.
+void production_owner_card()
+{
+    for (bool all : {false, true}) {
+        const uint8_t slot = all ? 0xffu : 3u;
+        setup();
+        put(slot3, image());
+        put_owner_mark();
+        expect(od_cmd_app_flash_erase, {slot}, {0, 0x49, RESP_AUTH_REQUIRED});
+        expect(od_cmd_app_flash_preload, {3}, {0, 0x4a, RESP_AUTH_REQUIRED});
+        assert(od_cmd_flash_take_arm(&owner) == OD_FLASH_ARM_NONE);
+        assert(card.files.at(slot3).data == image());
+        session_protected = true;
+        expect(od_cmd_app_flash_erase, {slot}, {0, 0x49, slot});
+        assert(!card.files.count(slot3) && card.files.count(OD_STORE_MARK_FILE) == 1u);
+        idle();
+    }
+
+    for (const Transfer transfer : {Transfer{false}, Transfer{true, true}}) {
+        setup();
+        put(slot3, image());
+        session_protected = true;
+        preload();
+        put_owner_mark();
+        session_protected = false;
+        assert(transfer.start() == OD_CMD_NACK && !transaction());
+        assert((replies.back() == Bytes{255, transfer.start_op(), OD_ERR_STORE_FAILED, 0}));
+        assert(card.files.at(slot3).data == image());
+        session_protected = true;
+        preload();
+        assert(transfer.start() == OD_CMD_OK && transfer.data() == OD_CMD_OK);
+        transfer.end(0x73u);
+        assert(state(3u) == OD_SLOT_VALID && card.files.count(OD_STORE_MARK_FILE) == 1u);
+        idle();
+    }
+
+    // A mark naming another device, or another card, does not make this device's session the
+    // owner's.
+    for (bool other_card : {false, true}) {
+        setup();
+        put(slot3, image());
+        put_owner_mark(other_card ? 0u : 0x5au);
+        if (other_card) card.cid = 7u;
+        expect(od_cmd_app_flash_erase, {3}, {0, 0x49, 3});
+        assert(!card.files.count(slot3));
+        idle();
+    }
+
+    // An unreadable mark admits only the owner: the filesystem refuses the read, or a sector read
+    // error reaches the disk layer and the card answers with the same card ID again.
+    for (bool disk : {false, true}) {
+        setup();
+        put(slot3, image());
+        put_owner_mark();
+        auto &mark = card.files.at(OD_STORE_MARK_FILE);
+        (disk ? mark.disk_error : mark.fail_read) = true;
+        expect(od_cmd_app_flash_erase, {3}, {0, 0x49, RESP_AUTH_REQUIRED});
+        expect(od_cmd_app_flash_preload, {3}, {0, 0x4a, RESP_AUTH_REQUIRED});
+        assert(mark_rechecks == (disk ? 2u : 0u));
+        session_protected = true;
+        expect(od_cmd_app_flash_preload, {3}, {0, 0x4a, 3});
+        assert(od_cmd_flash_take_arm(&owner) == 3);
+        expect(od_cmd_app_flash_erase, {3}, {0, 0x49, 3});
+        assert(!card.files.count(slot3) && card.files.count(OD_STORE_MARK_FILE) == 1u);
+        idle();
+    }
+
+    // Without that proof the card counts as lost, for the owner as well.
+    setup();
+    put(slot3, image());
+    put_owner_mark();
+    card.files.at(OD_STORE_MARK_FILE).disk_error = true;
+    fail_mark_recheck = true;
+    session_protected = true;
+    expect(od_cmd_app_flash_erase, {3}, {255, 0x49});
+    expect(od_cmd_app_flash_preload, {3}, {255, 0x4a});
+    assert(od_cmd_flash_take_arm(&owner) == OD_FLASH_ARM_NONE);
+    assert(card.files.at(slot3).data == image());
+    idle();
+}
+
+#if !OD_CAP_STORE_DISPLAY
+// The partition's mark from a qualified build for this device, in its first mark page.
+void put_raw_owner_mark(uint8_t device_tag = 0u)
+{
+    od_store_esp_raw_medium medium;
+    assert(od_store_esp_raw_probe(medium));
+    od_store_mark_t mark = {};
+    od_store_mark_device(mark.device);
+    mark.device[15] = device_tag;
+    std::memcpy(mark.medium, medium.identity, sizeof mark.medium);
+    mark.nonce = 0x1112131415161718ull;
+    mark.bind = od_store_mark_bind_raw(flash.data(), medium.start, medium.length);
+    od_store_mark_encode(&mark, flash.data() + OD_STORE_MARK_PAGE_FIRST * OD_STORE_MARK_PAGE_SIZE);
+}
+
+void raw_owner_setup()
+{
+    setup();
+    fail_mark_page_read = production_probe_fails = false;
+    globalConfig.flash_config_count = 0u;
+    displayReloadStore();
+    assert(od_store_begin(3u, 8u, 2u, OD_COLOR_SCHEME_MONO, 1u, sizeof frame));
+    assert(od_store_write(frame, sizeof frame) && od_store_finish(nullptr));
+}
+
+void production_owner_raw()
+{
+    for (bool all : {false, true}) {
+        const uint8_t slot = all ? 0xffu : 3u;
+        raw_owner_setup();
+        put_raw_owner_mark();
+        const std::array<uint8_t, partition_size> marked = flash;
+        expect(od_cmd_app_flash_erase, {slot}, {0, 0x49, RESP_AUTH_REQUIRED});
+        expect(od_cmd_app_flash_preload, {3}, {0, 0x4a, RESP_AUTH_REQUIRED});
+        assert(flash == marked && state(3u) == OD_SLOT_VALID);
+        session_protected = true;
+        preload();
+        session_protected = false;
+        assert(Transfer{false}.start() == OD_CMD_NACK && !od_store_storing());
+        assert(flash == marked);
+        session_protected = true;
+        expect(od_cmd_app_flash_erase, {slot}, {0, 0x49, slot});
+        assert(state(3u) != OD_SLOT_VALID);
+        assert(std::memcmp(flash.data(), marked.data(),
+                           (OD_STORE_MARK_PAGE_LAST + 1u) * OD_STORE_MARK_PAGE_SIZE) == 0);
+    }
+
+    // Another device's mark leaves the store to every session.
+    raw_owner_setup();
+    put_raw_owner_mark(0x5au);
+    expect(od_cmd_app_flash_erase, {3}, {0, 0x49, 3});
+
+    // Unreadable mark pages admit only the owner.
+    raw_owner_setup();
+    put_raw_owner_mark();
+    fail_mark_page_read = true;
+    expect(od_cmd_app_flash_erase, {3}, {0, 0x49, RESP_AUTH_REQUIRED});
+    session_protected = true;
+    expect(od_cmd_app_flash_erase, {3}, {0, 0x49, 3});
+
+    // A part that cannot be identified is refused, for the owner as well.
+    raw_owner_setup();
+    put_raw_owner_mark();
+    production_probe_fails = true;
+    session_protected = true;
+    expect(od_cmd_app_flash_erase, {3}, {255, 0x49});
+    expect(od_cmd_app_flash_preload, {3}, {255, 0x4a});
+    assert(state(3u) == OD_SLOT_VALID);
+}
+#endif
+#endif
+
 } // namespace
 
 #if OD_CAP_STORE_DISPLAY
@@ -2171,6 +2352,51 @@ void qualified_legacy_owner()
         session_protected = true;
         expect(od_cmd_app_flash_erase, {slot}, {0, 0x49, slot});
         assert(!card.files.count(slot3) && card.files.count(OD_STORE_MARK_FILE) == 1u);
+        idle();
+    }
+
+    // A sector read error on the mark file reaches the disk layer; the card is proven again by its
+    // card ID, and only the mark read fails.
+    for (bool all : {false, true}) {
+        qualified_setup();
+        card.files.at(OD_STORE_MARK_FILE).disk_error = true;
+        const uint8_t slot = all ? 0xffu : 3u;
+        session_protected = false;
+        expect(od_cmd_app_flash_erase, {slot}, {0, 0x49, RESP_AUTH_REQUIRED});
+        expect(od_cmd_app_flash_preload, {3}, {0, 0x4a, RESP_AUTH_REQUIRED});
+        assert(card.files.at(slot3).data == image() && mark_rechecks == 2u);
+        session_protected = true;
+        expect(od_cmd_app_flash_preload, {3}, {0, 0x4a, 3});
+        assert(od_cmd_flash_take_arm(&owner) == 3);
+        expect(od_cmd_app_flash_erase, {slot}, {0, 0x49, slot});
+        assert(intents.back() == od_sd_mount_intent::Modify && mark_rechecks == 4u);
+        assert(!card.files.count(slot3) && card.files.count(OD_STORE_MARK_FILE) == 1u);
+        idle();
+    }
+
+    // Without that proof the commands are refused as for any lost card, even for the owner.
+    qualified_setup();
+    od_cmd_flash_clear_arm(&owner);
+    card.files.at(OD_STORE_MARK_FILE).disk_error = true;
+    fail_mark_recheck = true;
+    expect(od_cmd_app_flash_erase, {3}, {255, 0x49});
+    expect(od_cmd_app_flash_preload, {3}, {255, 0x4a});
+    assert(od_cmd_flash_take_arm(&owner) == OD_FLASH_ARM_NONE);
+    assert(card.files.at(slot3).data == image() && mark_rechecks == 2u);
+    idle();
+
+    for (const Transfer transfer : {Transfer{false}, Transfer{true, true}}) {
+        qualified_setup();
+        preload();
+        card.files.at(OD_STORE_MARK_FILE).disk_error = true;
+        session_protected = false;
+        assert(transfer.start() == OD_CMD_NACK && intents.back() == od_sd_mount_intent::Upload);
+        assert(card.files.at(slot3).data == image() && !transaction());
+        session_protected = true;
+        preload();
+        assert(transfer.start() == OD_CMD_OK && transfer.data() == OD_CMD_OK);
+        transfer.end(0x73u);
+        assert(state(3u) == OD_SLOT_VALID && card.files.count(OD_STORE_MARK_FILE) == 1u);
         idle();
     }
 
@@ -2825,6 +3051,27 @@ extern "C" void __wrap_od_xfer_replace_active(void)
 }
 
 bool od_hal_secret_erase(enum od_hal_secret_id) { return true; }
+#endif
+
+#if OD_STORE_LEGACY_OWNER && !OD_CAP_STORE_DISPLAY
+bool od_flash_nor_esp_probe(od_flash_nor_esp_media *out)
+{
+    *out = {};
+    if (production_probe_fails) return false;
+    out->start = partition.address;
+    out->length = partition.size;
+    out->capacity = 16u * 1024u * 1024u;
+    out->jedec_id = 0x204018u;
+    out->flash_uid = 0x0123456789abcdefull;
+    out->has_flash_uid = true;
+    return true;
+}
+// The device identity a mark names; owner checks need a claimed device.
+void od_sec2_app_uid(uint8_t uid[8]) { std::memset(uid, 0, 8); }
+enum od_sec2_state od_sec2_state(void) { return OD_SEC2_CLAIMED; }
+#endif
+
+#if OD_CAP_STORE_DISPLAY
 
 // The internal partition has no proof here unless a case gives it one.
 bool od_flash_nor_esp_probe(od_flash_nor_esp_media *out)
@@ -2969,6 +3216,12 @@ int main(int argc, char **argv)
     else if (test == "deferred_boot") deferred_boot();
     else if (test == "display_heap") display_heap();
     else if (test == "slideshow_heap") slideshow_heap();
+#if OD_STORE_LEGACY_OWNER && !OD_ESP32_STORE_COEXISTENCE
+    else if (test == "production_owner_card") production_owner_card();
+#if !OD_CAP_STORE_DISPLAY
+    else if (test == "production_owner_raw") production_owner_raw();
+#endif
+#endif
 #if OD_CAP_STORE_DISPLAY
     else if (test == "qualified_legacy_owner") qualified_legacy_owner();
     else if (test == "qualified_display") qualified_display();
@@ -3214,6 +3467,12 @@ const esp_partition_t *esp_partition_find_first(esp_partition_type_t,
 }
 esp_err_t esp_partition_read(const esp_partition_t *, size_t offset, void *dst, size_t size)
 {
+#if OD_STORE_LEGACY_OWNER && !OD_CAP_STORE_DISPLAY
+    if (fail_mark_page_read && size == OD_STORE_MARK_PAGE_SIZE && offset >= OD_STORE_MARK_PAGE_SIZE &&
+        offset < 4096u) {
+        return ESP_FAIL;
+    }
+#endif
     if (fail_partition_header_read && size != sizeof frame) return ESP_FAIL;
     if (fail_partition_payload_read && size == sizeof frame) {
         std::memcpy(dst, flash.data() + offset, size - 1u);

@@ -36,6 +36,10 @@ void (*on_call)(const char *name);
 void (*on_mount)();
 void (*on_write)(const uint8_t *src, size_t len, size_t pos);
 std::vector<std::string> calls;
+#if OD_STORE_LEGACY_OWNER
+unsigned mark_rechecks;
+bool fail_mark_recheck;
+#endif
 #if OD_SD_TRANSACTION_GUARD
 bool guard_enabled, guard_unavailable, panel_busy, panel_warm;
 bool latch_unavailable, latch_armed, latch_edge, lease_open;
@@ -51,7 +55,22 @@ namespace {
 Volume *mounted;
 bool uploading;
 bool io_failed;
+#if OD_STORE_LEGACY_OWNER
+// As the disk layer: inside a mark read, a disk error fails only the read until the recheck.
+bool mark_scope, mark_failed;
+#endif
 unsigned open_files, open_dirs, mount_id;
+
+void disk_read_error()
+{
+#if OD_STORE_LEGACY_OWNER
+    if (mark_scope) {
+        mark_failed = true;
+        return;
+    }
+#endif
+    io_failed = true;
+}
 #if OD_SD_TRANSACTION_GUARD
 od_sd_mount_intent mount_intent;
 bool guarded, poisoned;
@@ -141,6 +160,10 @@ void reset()
     on_write = nullptr;
     on_tick_wait = nullptr;
     calls.clear();
+#if OD_STORE_LEGACY_OWNER
+    mark_rechecks = 0u;
+    fail_mark_recheck = false;
+#endif
 #if OD_SD_TRANSACTION_GUARD
     guard_enabled = guard_unavailable = panel_busy = panel_warm = false;
     latch_unavailable = latch_armed = latch_edge = lease_open = false;
@@ -293,6 +316,42 @@ void od_sd_esp_volume(uint64_t &capacity, uint32_t &serial)
 }
 
 bool od_sd_esp_io_failed() { return owns_bus() && io_failed; }
+
+#if OD_SD_TRANSACTION_GUARD || OD_STORE_LEGACY_OWNER
+bool od_sd_esp_card_identity(uint8_t (&id)[16])
+{
+    if (!owns_bus() || mounted != inserted || io_failed) return false;
+    std::memset(id, 0, sizeof id);
+    id[0] = mounted->cid;
+    id[15] = 0x41u;
+    return true;
+}
+#endif
+
+#if OD_STORE_LEGACY_OWNER
+void od_sd_esp_mark_read_begin()
+{
+    mark_scope = owns_bus();
+    mark_failed = false;
+}
+
+bool od_sd_esp_mark_read_end(bool &disk_error)
+{
+    mark_scope = false;
+    disk_error = false;
+    if (!owns_bus()) return false;
+    if (!mark_failed) return !io_failed;
+    mark_failed = false;
+    disk_error = true;
+    ++mark_rechecks;
+    if (!fail_mark_recheck && mounted == inserted && !io_failed) return true;
+    io_failed = true;
+#if OD_SD_TRANSACTION_GUARD
+    poisoned = true;
+#endif
+    return false;
+}
+#endif
 bool od_sd_esp_mounted_present()
 {
 #if OD_SD_TRANSACTION_GUARD
@@ -328,15 +387,6 @@ bool od_sd_esp_lease_latch_arm()
 bool od_sd_esp_lease_latch_release()
 {
     lease_open = latch_armed = false;
-    return true;
-}
-
-bool od_sd_esp_card_identity(uint8_t (&id)[16])
-{
-    if (!owns_bus() || mounted != inserted) return false;
-    std::memset(id, 0, sizeof id);
-    id[0] = mounted->cid;
-    id[15] = 0x41u;
     return true;
 }
 
@@ -410,7 +460,12 @@ FRESULT f_read(FIL *file, void *dst, UINT bytes, UINT *read)
     validate(file);
     *read = 0;
     const auto &entry = *static_cast<File *>(file->entry);
-    if (!call("read") || entry.fail_read ||
+    if (!call("read")) return FR_DISK_ERR;
+    if (entry.disk_error) {
+        disk_read_error();
+        return FR_DISK_ERR;
+    }
+    if (entry.fail_read ||
         (entry.fail_payload_read && file->pos >= OD_ODF_HEADER_SIZE)) return FR_DISK_ERR;
     if (on_header_read != nullptr && file->pos == 0 && bytes == OD_ODF_HEADER_SIZE) on_header_read();
     if (on_payload_read != nullptr && file->pos >= OD_ODF_HEADER_SIZE) on_payload_read();
@@ -419,7 +474,7 @@ FRESULT f_read(FIL *file, void *dst, UINT bytes, UINT *read)
     std::memcpy(dst, data.data() + file->pos, *read);
     // Leave matching bytes in the unread tail to exercise the length check independently of CRC.
     if (call_count == short_read_call && *read != 0) --*read;
-    if (call_count == ignored_read_error_call) io_failed = true;
+    if (call_count == ignored_read_error_call) disk_read_error();
     file->pos += *read;
     return FR_OK;
 }

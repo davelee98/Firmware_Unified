@@ -371,6 +371,8 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     OD_CAP_READ_IDENT=1
     OD_CAP_IMGSTORE=1
     OD_STORE_REPORT_BACKEND=1
+    # Legacy slot commands honour an ownership mark a qualified build left on the partition or card.
+    OD_STORE_LEGACY_OWNER=1
     OD_CAP_ACTION=1
     OD_CAP_WAKE_ACTION=1
     OD_CAP_SLIDESHOW=1
