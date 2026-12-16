@@ -2,6 +2,14 @@
  * See od_cfg_policy.h for the rules; this file is their only implementation. */
 #include "od_cfg_policy.h"
 
+#include "od_caps.h"
+#if OD_STORE_CONFIG_BINDINGS
+#include "od_store_registry.h"
+#endif
+#if OD_CAP_IMGSTORE
+#include "od_cfg_index.h"
+#endif
+
 #include <stddef.h>
 #include <string.h>
 
@@ -406,6 +414,7 @@ enum od_config_store_result od_cfg_policy_save(void *workspace, uint32_t workspa
     if (payload != slot) {
         memmove(slot, payload, len);
     }
+    s_admit_show_key_changed = false;
     rc = od_cfg_policy_admit(slot, &n, cap);
     if (rc != OD_CFG_POLICY_OK) {
         od_log_warn("Config write refused by the SEC2 policy: 0x%02x", (unsigned)rc);
@@ -414,9 +423,24 @@ enum od_config_store_result od_cfg_policy_save(void *workspace, uint32_t workspa
     }
     {
         const bool redraw = s_admit_show_key_changed;
-        const enum od_config_store_result r = od_config_store_save(workspace, workspace_cap, slot, n);
-
         s_admit_show_key_changed = false;
+#if OD_STORE_CONFIG_BINDINGS
+        if (!od_store_app_admit_bindings(od_span_make(slot, n))) {
+            od_config_store_set_save_error(OD_ERR_CONFIG_WRITE_FAILED);
+            return OD_CONFIG_STORE_IO;
+        }
+#endif
+#if OD_CAP_IMGSTORE
+        uint32_t generation;
+        if (!od_cfg_index_admit(od_span_make(slot, n), OD_CFG_DEFAULT_LUT_MATCH, &generation)) {
+            od_config_store_set_save_error(OD_ERR_CONFIG_WRITE_FAILED);
+            return OD_CONFIG_STORE_IO;
+        }
+        const enum od_config_store_result r =
+            od_config_store_save_current(workspace, workspace_cap, slot, n, generation);
+#else
+        const enum od_config_store_result r = od_config_store_save(workspace, workspace_cap, slot, n);
+#endif
         /* 10.7: a stored toggle of SHOW_KEY_ON_SCREEN redraws the boot screen at once (the
          * target ignores it in claim mode, od_sec2_app.h). */
         if (r == OD_CONFIG_STORE_OK && redraw) {
@@ -448,7 +472,7 @@ static bool load_ws(uint8_t **ws_out, uint32_t *cap_out, uint8_t **blob, uint32_
     return od_config_store_load(*blob, len) == OD_CONFIG_STORE_OK;
 }
 
-static bool store_only_27(uint8_t *ws, uint32_t cap)
+static bool store_only_27(uint8_t *ws, uint32_t cap, bool rest_sync)
 {
     uint8_t *p = od_config_store_payload(ws);
     const uint32_t n = OD_CFG_TLV_HEADER_LEN + INSERT_LEN + OD_CFG_TLV_CRC_LEN;
@@ -462,6 +486,7 @@ static bool store_only_27(uint8_t *ws, uint32_t cap)
         return false;
     }
     crc_put(p, n);
+    if (rest_sync) return od_config_store_save_rest(ws, cap, p, n) == OD_CONFIG_STORE_OK;
     return od_config_store_save(ws, cap, p, n) == OD_CONFIG_STORE_OK;
 }
 
@@ -473,7 +498,7 @@ enum od_config_store_result od_cfg_policy_clear_store(void)
 #if OD_SEC2
     if (od_sec2_state() == OD_SEC2_CLAIMED) {
         if (od_claim_app_workspace_busy() || (ws = od_claim_app_workspace(&cap)) == NULL ||
-            cap < OD_CONFIG_STORE_MAX_RECORD || !store_only_27(ws, cap)) {
+            cap < OD_CONFIG_STORE_MAX_RECORD || !store_only_27(ws, cap, false)) {
             return OD_CONFIG_STORE_IO;
         }
         od_claim_app_config_changed();
@@ -606,7 +631,7 @@ void od_cfg_policy_rest_sync(void)
         if (!od_claim_app_workspace_busy() &&
             od_config_store_load(&probe, &probe_len) == OD_CONFIG_STORE_EMPTY &&
             (ws = od_claim_app_workspace(&cap)) != NULL && cap >= OD_CONFIG_STORE_MAX_RECORD &&
-            store_only_27(ws, cap)) {
+            store_only_27(ws, cap, true)) {
             od_claim_app_config_changed();
         }
         return;
@@ -644,7 +669,7 @@ void od_cfg_policy_rest_sync(void)
     if (crc_was_ok) {
         crc_put(blob, len);
     }
-    if (od_config_store_save(ws, cap, blob, len) == OD_CONFIG_STORE_OK) {
+    if (od_config_store_save_rest(ws, cap, blob, len) == OD_CONFIG_STORE_OK) {
         od_claim_app_config_changed();
     }
 }

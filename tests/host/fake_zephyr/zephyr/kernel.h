@@ -9,17 +9,35 @@
 #ifndef OD_TEST_FAKE_ZEPHYR_KERNEL_H
 #define OD_TEST_FAKE_ZEPHYR_KERNEL_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+/* Connection generation and deferred-close flag in the single-threaded transport test. */
+typedef int32_t atomic_t;
+static inline atomic_t atomic_get(const atomic_t *value) { return *value; }
+static inline void atomic_set(atomic_t *value, atomic_t next) { *value = next; }
+static inline void atomic_inc(atomic_t *value) { ++*value; }
+static inline bool atomic_cas(atomic_t *value, atomic_t expected, atomic_t next)
+{
+    if (*value != expected) {
+        return false;
+    }
+    *value = next;
+    return true;
+}
+
 /* Total milliseconds asked for since the last fake_zephyr_reset(). */
 extern uint32_t fake_k_sleep_ms;
 void fake_zephyr_reset(void);
 
 void k_msleep(int32_t ms);
+
+typedef void *k_tid_t;
+k_tid_t k_current_get(void);
 
 /* Busy-wait, for the bit-banged I2C engine. The suite that uses it checks EDGE ORDER, not
  * timing, so an implementation may discard the argument -- but it must exist, or the engine
@@ -29,6 +47,24 @@ void k_busy_wait(uint32_t us);
 /* Milliseconds since boot. Settable, so a test can pin a timestamp rather than race one. */
 extern uint32_t fake_k_uptime_ms;
 uint32_t k_uptime_get_32(void);
+
+/* The rail lock (od_rail.c). Depth-counted so a suite can see it balanced. */
+struct k_mutex {
+    int depth;
+};
+#define K_MUTEX_DEFINE(name) struct k_mutex name
+#define K_FOREVER (-1)
+static inline int k_mutex_lock(struct k_mutex *mutex, int timeout)
+{
+    (void)timeout;
+    ++mutex->depth;
+    return 0;
+}
+static inline int k_mutex_unlock(struct k_mutex *mutex)
+{
+    --mutex->depth;
+    return 0;
+}
 
 /* CMSIS, not the kernel -- but it reaches a target source through this header, so the stand-in
  * lives here too. Counted rather than performed, obviously. */

@@ -22,13 +22,13 @@ enum od_setup_screen {
     OD_SETUP_SCREEN_NORMAL = 0,
     OD_SETUP_SCREEN_SETUP  = 1,   /* claim mode, no claim yet: "SETUP MODE", id, QR /l/?f=1&k=1 */
     OD_SETUP_SCREEN_CODE   = 2,   /* a claim is pending: "CLAIM CODE", the 6 digits, id */
-    OD_SETUP_SCREEN_RESET  = 3,   /* factory reset, before the erase: "FACTORY RESET", QR /l/?f=1&k=2 */
+    OD_SETUP_SCREEN_RESET  = 3,   /* factory reset: "FACTORY RESET", QR /l/?f=1&k=2 */
     OD_SETUP_SCREEN_LOW_BATTERY = 4 /* refreshes stopped: "LOW BATTERY", id; code != 0 = primary cell */
 };
 
 /* Draw one screen of the family through the boot-screen path in display mode 0, from the config
- * as it is stored now. `code` is the 0..999999 claim code (CODE), or nonzero for a battery that is
- * replaced rather than charged (LOW_BATTERY). Fixed firmware text only:
+ * as it is stored now. `code` is the 0..999999 claim code (CODE). A nonzero value adds an image
+ * erase warning (RESET) or selects the replace-battery text (LOW_BATTERY). Fixed firmware text only:
  * nothing from 0x2C or any other config string. Returns false when nothing could be drawn (no
  * display, mode 0 not drawable, panel error). MAY BLOCK for the refresh (BG22); the caller has
  * already flushed any reply that must leave first. */
@@ -68,9 +68,51 @@ int od_claim_app_pin_read(uint8_t pin);
 /* Busy-wait `ms` milliseconds and feed the watchdog. Used only at boot, before the radio. */
 void od_claim_app_wait_ms(uint32_t ms);
 
+/* ------------------------------------------------------------- the claim buttons --- */
+
+/* One button of the stored config that the claim hold (SECURITY_V2 7.11) may use. `pin` is in
+ * the encoding od_claim_app_pin_read() takes. */
+#define OD_HOLD_BTN_ACTIVE_LOW  0x01u   /* pressed reads 0 */
+#define OD_HOLD_BTN_PULL_UP     0x02u
+#define OD_HOLD_BTN_PULL_DOWN   0x04u
+
+struct od_hold_button {
+    uint8_t pin;
+    uint8_t flags;
+};
+
+/* The buttons of the config in use, at most `cap`, in config order: every pin the target reads
+ * as a button, EXCEPT one that switches the device off (a power latch's button). The target has
+ * already configured them as inputs. 0 = none, or a target without buttons. Called at boot from
+ * od_security_boot() (after the config is loaded) and from the loop. */
+uint8_t od_claim_app_buttons(struct od_hold_button *out, uint8_t cap);
+
+/* The device is driving its panel, an LED or its buzzer right now. A button sample taken then,
+ * or within a second after, does not count toward the accept hold: a refresh or a buzzer can
+ * couple into a button line. */
+bool od_claim_app_hold_blank(void);
+
+/* Identity of the live BLE connection, or zero. When verifying entry, consult the stack if
+ * its close event could still be queued. Called only from the ordinary loop. */
+uint32_t od_claim_app_link_id(bool verify);
+
+/* Monotonic across sleep and retention, reset only on cold startup. */
+uint64_t od_claim_app_now_ms(void);
+
+/* The loop binds the persistent controller at admission and clears it after
+ * final release. Rebase only the still-live verified connection. */
+struct od_bc_controller;
+bool od_claim_app_teardown_pending(void);
+/* Serialize admission with out-of-band firmware updates. */
+bool od_claim_app_update_hold(bool acquire);
+void od_claim_app_reserve(const struct od_bc_controller *controller);
+bool od_claim_app_reserved(const struct od_bc_controller *controller);
+void od_claim_app_revoke(void);
+void od_claim_app_rebase(uint32_t instance, uint64_t released);
+
 /* ------------------------------------------------------------------ factory reset --- */
 
-/* R5a: erase every image-store slot. true when done, or when no store is configured / mounts. */
+/* R5a: erase every image-store slot. true when done or when there is no store to erase. */
 bool od_claim_app_erase_images(void);
 
 /* R5b: erase BLE bonds and target extras kept outside the config (BG22 FMDN runtime objects).

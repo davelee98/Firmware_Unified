@@ -122,6 +122,7 @@ const struct SecurityConfig *od_get_parsed_security(void) { return NULL; }
 uint16_t opendisplay_ble_get_app_version(void) { return 0x0105u; }
 uint8_t opendisplay_ble_get_app_version_patch(void) { return 3u; }
 void opendisplay_ble_schedule_dfu(void) { }
+void opendisplay_ble_health_served(void) { }
 void opendisplay_ble_schedule_deep_sleep(void) { }
 void (*fake_silabs_reload_hook)(void);
 
@@ -250,3 +251,5 @@ void opendisplay_pipe_reset_transport(void)
 void sl_bt_run(void) { }
 #endif
 void NVIC_SystemReset(void) { ++fake_silabs_resets; }
+
+bool opendisplay_display_config_busy(void) { return false; }

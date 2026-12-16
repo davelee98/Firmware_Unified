@@ -6,11 +6,13 @@
 #include "od_cmd.h"
 #include "od_config_read.h"
 #include "od_core.h"
+#include "od_flash_app.h"
 #include "od_dispatch.h"
 #include "od_sec2.h"
 #include "od_span.h"
 #include "od_txq.h"
 #include "od_xfer.h"
+#include "opendisplay_ble.h"
 #include "opendisplay_display.h"
 
 #include "sl_component_catalog.h"
@@ -141,6 +143,12 @@ void opendisplay_pipe_abort_xfer_barrier(uint32_t tag)
 
 void opendisplay_pipe_reset_transport(void)
 {
+#if OD_EPD_WITH_ASYNC
+  if (opendisplay_ble_claim_reserved()) {
+    reset_transport_state();
+    return;
+  }
+#endif
   if (!od_xfer_frames_may_arrive()) {
     /* A transport reset is also the target's fail-safe panel power-off path. */
     opendisplay_display_abort();
@@ -157,6 +165,11 @@ void opendisplay_pipe_set_characteristic(uint16_t pipe_value_handle)
 
 void opendisplay_pipe_on_connection_closed(void)
 {
+#if OD_CAP_IMGSTORE
+  const od_reply_t owner = { .origin = OD_ORIGIN_BLE, .tag = s_connection_epoch };
+
+  od_cmd_flash_clear_arm(&owner);
+#endif
   s_notify = false;
   s_connection = 0xFFu;
   opendisplay_pipe_reset_transport();
@@ -215,6 +228,7 @@ static void dispatch_write(const uint8_t *data, uint16_t len)
   rp.origin = OD_ORIGIN_BLE;
   rp.tag = s_connection_epoch;
   outcome = od_dispatch_frame(&rp, od_span_make(data, len));
+  opendisplay_ble_health_served();
   od_core_frame_done(&rp, outcome);
   (void)od_txq_process();
 }

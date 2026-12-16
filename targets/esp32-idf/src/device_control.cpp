@@ -4,8 +4,10 @@
 #include "structs.h"
 #include "touch_input.h"
 #include "power_latch.h"
+#include "od_sd_esp.h"
 #include "buzzer_control.h"
 #include "od_log.h"
+#include "wake_action.h"
 #include "wake_button.h"
 #include <string.h>
 
@@ -13,6 +15,7 @@ void enterDeepSleep(bool force = false, uint32_t overrideSleepSeconds = 0);
 
 #include <esp_system.h>
 #include "driver/gpio.h"
+#include "od_esp_gpio_range.h"
 #include "od_hal_adc.h"
 #include "od_hal_gpio.h"
 #include "od_action.h"
@@ -24,6 +27,7 @@ void enterDeepSleep(bool force = false, uint32_t overrideSleepSeconds = 0);
 #include "wifi_service.h"      // OPENDISPLAY_HAS_WIFI + opendisplay_lan_teardown()
 
 #include "ble_transport.h"
+#include "link_owner.h"
 
 extern uint8_t rebootFlag;
 extern struct od_config globalConfig;
@@ -36,6 +40,9 @@ void updatemsdata();
 #include "od_cmd_reply.h"
 #include "od_deep_sleep.h"
 #include "config_parser.h"
+#include "od_claim_app.h"
+#include "od_claim_mode.h"
+#include "od_sec2_app.h"
 
 extern ButtonState buttonStates[MAX_BUTTONS];
 
@@ -72,17 +79,14 @@ static void pollConfiguredPowerOffButtons() {
             s_pwrOffStartMs[i] = od_hal_uptime_ms();
             continue;
         }
-        if (!s_pwrOffDone[i] && od_hal_uptime_ms() - s_pwrOffStartMs[i] >= btn->power_off_hold_ms) {
+        if (!s_pwrOffDone[i] && od_hal_uptime_ms() - s_pwrOffStartMs[i] >= btn->power_off_hold_ms &&
+            !powerLatchClaimReserved() && od_sd_esp_quiesce()) {
             s_pwrOffDone[i] = true;
             passiveBuzzerPowerOffAlert();
             powerLatchTriggerOff();
         }
     }
 }
-
-// BinaryInputs.input_type wire values (see structs.h for the full contract).
-// 2 is reserved for switches (host-side feature); the ADC ladder uses 3.
-#define BINARY_INPUT_TYPE_ADC_LADDER 3
 
 // --- ADC resistor-ladder buttons (e.g. XTEINK X4) -------------------------
 // Several buttons share one ADC pin via a resistor ladder, distinguished by
@@ -144,7 +148,7 @@ static int classifyAdcLadder(int adc, const AdcLadder* l) {
 }
 
 static void registerAdcLadder(const struct BinaryInputs* input) {
-    if (adcLadderCount >= MAX_ADC_LADDERS) return;
+    if (adcLadderCount >= MAX_ADC_LADDERS || !od_esp_gpio_in_range(input->input_pin_1)) return;
     uint8_t n = input->reserved[0];                        // num_buttons
     if (n == 0 || n > MAX_LADDER_BUTTONS) {
         od_log_warn("ADC ladder: count %u out of range 1..%u on pin %u, skipping",
@@ -229,7 +233,10 @@ static void pollAdcButtons() {
         uint8_t data = (uint8_t)((l->last_button_id & 0x07) |
                                  ((l->press_count & 0x0F) << 3) |
                                  ((state & 0x01) << 7));
-        if (l->byte_index < 11) dynamicreturndata[l->byte_index] = data;
+        if (l->byte_index < 11) {
+            dynamicreturndata[l->byte_index] = data;
+            WakeActions::noteInput();
+        }
         if (state != 0u) od_adv_app_boost();   // before the publish, which picks the interval
         updatemsdata();
         if (state != 0u) buttonPressFeedback(l->last_button_id);
@@ -433,6 +440,11 @@ static void ledButtonPressAlert(void) {
 }
 
 void buttonPressFeedback(uint8_t button_id) {
+    // Claim mode keeps the indicators its own (SECURITY_V2 7.4), and the accept hold of a
+    // button claim ignores samples taken while an LED or the buzzer runs.
+    if (od_claim_mode_active()) {
+        return;
+    }
     // A config carrying a 0xB2 table owns the press: the table's BUTTON_PRESS entry is the
     // feedback, and the flag bits would double it. Without a table the flag bits apply.
     if (od_action_stats()->tables != 0u) {
@@ -495,15 +507,12 @@ static void publishButtonMsd(ButtonState* btn, uint8_t pressed) {
     dynamicreturndata[btn->byte_index] = (uint8_t)((btn->button_id & 0x07u) |
                                                    ((btn->press_count & 0x0Fu) << 3) |
                                                    ((btn->current_state & 0x01u) << 7));
+    WakeActions::noteInput();
     od_adv_app_boost();
     updatemsdata();
 }
 
-void buttonWakeDeliverSyntheticClick(void) {
-    const int idx = wakeButtonFindIndex();
-    if (idx < 0) {
-        return;
-    }
+void buttonWakeDeliverSyntheticClick(int idx) {
     ButtonState* btn = &buttonStates[idx];
     btn->press_count = (uint8_t)((btn->press_count + 1u) & 0x0Fu);
     od_log_info("Button wake: synthetic click id=%u pin=%u", btn->button_id, btn->pin);
@@ -626,7 +635,7 @@ void initButtons() {
                 continue;
             }
             uint8_t pin = *instancePins[pinIdx];
-            if (pin == 0xFF) continue;
+            if (!od_esp_gpio_in_range(pin)) continue;
             if (touch_input_gpio_is_touch_int(pin)) {
                 od_log_debug("Button: skip pin %u (reserved for GT911 INT)", pin);
                 continue;
@@ -684,6 +693,50 @@ void initButtons() {
             }
         }
     }
+}
+
+// SECURITY_V2 7.11: the buttons initButtons() would register from the config in use, by the
+// same rules, without the ones that switch the device off (a power_off flag, or the power
+// latch's own button). Reads the config only, so it is valid before initButtons() has run.
+extern "C" uint8_t od_claim_app_buttons(struct od_hold_button *out, uint8_t cap) {
+    uint8_t n = 0;
+    uint8_t registered = 0;
+    const bool latchButton = powerLatchMosfetConfigured() || powerLatchDffConfigured();
+    for (uint8_t instanceIdx = 0; instanceIdx < globalConfig.binary_input_count; instanceIdx++) {
+        const struct BinaryInputs* input = &globalConfig.binary_inputs[instanceIdx];
+        if (input->input_type != OD_INPUT_TYPE_BUTTON || input->button_data_byte_index > 10) continue;
+        const uint8_t instancePins[8] = {
+            input->input_pin_1, input->input_pin_2, input->input_pin_3, input->input_pin_4,
+            input->input_pin_5, input->input_pin_6, input->input_pin_7, input->input_pin_8
+        };
+        for (uint8_t pinIdx = 0; pinIdx < 8; pinIdx++) {
+            const uint8_t bit = (uint8_t)(1u << pinIdx);
+            const uint8_t pin = instancePins[pinIdx];
+            if (input->pins_used != 0 && (input->pins_used & bit) == 0) continue;
+            if (pin == 0xFF || touch_input_gpio_is_touch_int(pin)) continue;
+            if (registered >= MAX_BUTTONS) return n;
+            registered++;
+            if ((input->power_off_flags & bit) != 0) continue;
+            if (latchButton && pin == globalConfig.system_config.pwr_pin_3) continue;
+            if (n >= cap) return n;
+            out[n].pin = pin;
+            out[n].flags = (uint8_t)(((input->invert & bit) != 0 ? OD_HOLD_BTN_ACTIVE_LOW : 0u) |
+                                     ((input->pullups & bit) != 0 ? OD_HOLD_BTN_PULL_UP : 0u) |
+                                     ((input->pulldowns & bit) != 0 ? OD_HOLD_BTN_PULL_DOWN : 0u));
+            n++;
+        }
+    }
+    return n;
+}
+
+extern "C" bool od_claim_app_hold_blank(void) {
+    return od_sec2_app_display_busy() || s_led_running || buzzerActive();
+}
+
+extern "C" uint32_t od_claim_app_link_id(bool verify) {
+    (void)verify;
+    const auto owner = linkOwnerId();
+    return owner.who == OWNER_BLE && ble.instanceLive(owner.handle, owner.epoch) ? owner.epoch : 0u;
 }
 
 void enterDFUMode() {

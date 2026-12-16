@@ -73,6 +73,7 @@ set(OD_PROFILE_TELINK
     OD_CAP_DUAL_CS=0
     OD_CAP_LOG=0
     OD_CAP_NFC=0
+    OD_STORE_SD_EXCLUDED=1
     OD_CAP_IMGSTORE=0
     OD_CAP_ACTION=0
     OD_CAP_DRIVE_WRITE=0
@@ -85,6 +86,7 @@ set(OD_PROFILE_TELINK
     OD_CONFIG_WITH_NFC=0
     OD_CONFIG_WITH_FINDMY=0
     OD_CONFIG_WITH_DATA_EXTENDED=0
+    OD_EPD_WITH_ASYNC=1
     OD_EPD_WITH_WINDOW=0
     OD_EPD_LUT_CACHE=0
     # The scale-2 and -3 boot logos are chosen only under 30 % of a 500+ px logical width;
@@ -150,6 +152,7 @@ set(OD_TLSR_TARGET_SOURCES
 
 set(OD_DEFS ${OD_PROFILE_TELINK}
     OD_IDENT_TARGET=OD_IDENT_TARGET_TELINK
+    OD_CM_HOLD_BUTTONS=0
     OD_FW_MAJOR=${OD_FW_MAJOR} OD_FW_MINOR=${OD_FW_MINOR} OD_FW_PATCH=${OD_FW_PATCH}
     OD_BUILD_ID="${OD_BUILD_ID}")
 set(OD_FORCE_INCLUDE -include "${CMAKE_CURRENT_LIST_DIR}/libc/include/od_tlsr_compat.h")
@@ -165,6 +168,9 @@ target_include_directories(od_tlsr PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/src" "${CMAKE_CURRENT_LIST_DIR}/libc/include"
     ${OD_SHARED_INCLUDE_DIRS} ${SDK_INCLUDES})
 target_compile_options(od_tlsr PRIVATE ${TC32_CFLAGS} ${OD_FORCE_INCLUDE} -Wall)
+# The boot screen's build ID, refreshed every build (od_boot_app_build_id()).
+include("${OD_SHARED_DIR}/git_sha.cmake")
+od_build_id_source(od_tlsr)
 
 # ---- link with tc32-elf-ld, as the SDK's projects do ----
 # od_rt.o precedes -lgcc (libc/od_rt.c says why); the SDK's two binary libraries follow the

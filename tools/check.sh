@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # check.sh -- every gate this repo has, run locally.
 #
-# CI (.github/workflows/ci.yml) runs this same gate on every push and pull request, via
-# tools/ci_check.sh, with the three target builds split out into build.yml. Run it locally
-# before you push anyway: CI is the backstop, not the first look.
+# CI checks script syntax and builds the firmware targets. Run the host tests, sanitizers,
+# fuzzers and wire corpus locally with this script.
 #
 #   tools/check.sh                 boundary + host suites + sanitizers + fuzz + arduino-free
 #   tools/check.sh --targets       also builds ESP32, Nordic, Silabs and Telink targets. Required
@@ -1240,8 +1239,8 @@ check "esp32: no panel library" esp32_panel_library_absent
 
 # ================================================================================== host suites ==
 # Two host tests (bench_dispatch_gate, nfc_read_tool) import the ESP32 bench CLI, which needs
-# PyYAML and cryptography in the Python CMake picks (tools/requirements-host.txt; CI installs
-# python3-yaml + python3-cryptography). Missing modules are an environment gap, not a code
+# PyYAML and cryptography in the Python CMake picks (tools/requirements-host.txt; on Debian or
+# Ubuntu, python3-yaml + python3-cryptography). Missing modules are an environment gap, not a code
 # failure, so those two are excluded and reported as one SKIP below rather than as failures.
 OD_PY_TOOL_TESTS='^(bench_dispatch_gate|nfc_read_tool)$'
 OD_PY_TOOL_MISSING=""
@@ -1395,9 +1394,11 @@ check "host: NFC capability-off link proof" nfc_off_link_proof
 # and od_sec2, whose inputs an unauthenticated peer controls. halt_on_error is not decoration:
 # UBSan's default is to print a diagnostic and carry on with status 0.
 host_sanitizers() {
-    local dir="$BUILD_ROOT/host-asan"
+    local dir="$BUILD_ROOT/host-asan-gcc"
+    local flags="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
     cmake -S tests/host -B "$dir" \
-          -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+          -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+          -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags" \
           -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" >/dev/null \
         && cmake --build "$dir" -j"$(nproc)" \
         && UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
@@ -1421,10 +1422,10 @@ fi
 #
 # A crash writes its input to ./crash-<sha1>. Commit it to the corpus AND pin it as a numbered
 # case in the corresponding ordinary host test, so the regression fails without fuzzing too.
-FUZZ_TARGETS=(sec2_frames pipe_start pipe_data config_drive cfg_policy)
+FUZZ_TARGETS=(sec2_frames pipe_start pipe_data config_drive config_drive_candidates cfg_policy)
 
 fuzz_all() {
-    local dir="$BUILD_ROOT/fuzz" t
+    local dir="$BUILD_ROOT/fuzz" t corpus
     cmake -S tests/host -B "$dir" -DCMAKE_C_COMPILER=clang >/dev/null \
         && cmake --build "$dir" -j"$(nproc)" || return 1
     # If tests/fuzz ever stops being registered -- a renamed guard, a moved directory -- the loop
@@ -1437,10 +1438,14 @@ fuzz_all() {
     done
     for t in "${FUZZ_TARGETS[@]}"; do
         echo "--- $t (${FUZZ_TIME}s)"
+        corpus="$t"
+        if [[ "$t" == config_drive_candidates ]]; then
+            corpus=config_drive
+        fi
         mkdir -p "$dir/new-corpus/$t"
         UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
             "$dir/fuzz/od_fuzz_$t" -max_total_time="$FUZZ_TIME" -runs=2000000 \
-            -print_final_stats=1 "$dir/new-corpus/$t" "tests/fuzz/corpus/$t" || return 1
+            -print_final_stats=1 "$dir/new-corpus/$t" "tests/fuzz/corpus/$corpus" || return 1
         echo "    new inputs (not committed): $(find "$dir/new-corpus/$t" -type f | wc -l)"
     done
 }
@@ -1528,12 +1533,16 @@ check "release: test-only builds off in every release configuration" sec2_trace_
 # a work queue) from the loop's sliced wait for it. host claim_mode_test covers the shared half.
 sec2_boot_count_independent_of_screen() {
     local rc=0 f
-    for f in targets/esp32-idf/src/od_epd_esp.cpp targets/efr32bg22-slc/od_epd_io_silabs.c \
-             targets/nordic-zephyr/src/opendisplay_ble.c; do
-        if ! grep -q 'od_claim_mode_tick_count()' "$f"; then
-            echo "$f: no od_claim_mode_tick_count() -- a refresh would delay the boot count"; rc=1
+    for f in targets/esp32-idf/src/{od_epd_esp,display_it8951,display_service,od_cardstore}.cpp \
+             targets/efr32bg22-slc/od_epd_io_silabs.c targets/efr32bg22-slc/opendisplay_display.cpp \
+             targets/nordic-zephyr/src/{od_epd_nordic,opendisplay_display}.c; do
+        if ! grep -q 'od_claim_mode_tick_wait()' "$f"; then
+            echo "$f: no od_claim_mode_tick_wait() -- a refresh would delay the boot count"; rc=1
         fi
     done
+    if ! grep -q 'od_claim_mode_tick_count()' targets/nordic-zephyr/src/opendisplay_ble.c; then
+        echo "nordic: the loop must service the boot count while the boot-screen worker draws"; rc=1
+    fi
     return $rc
 }
 check "sec2: boot count independent of the panel refresh" sec2_boot_count_independent_of_screen
@@ -1541,6 +1550,8 @@ check "release: in-source version defaults agree" tools/release/version.sh --che
 check "release: artefact collector selftest" bash tools/release/selftest.sh
 check "esp32: factory partition in every table, manifest lookup" \
     python3 targets/esp32-idf/tools/web_flash_parts.py --selftest
+check "esp32: USB layout preservation preflight" \
+    python3 targets/esp32-idf/tools/test_check_usb_layout.py
 
 # ============================================================================== wire corpus ==
 # The cross-repo wire contract: the same vectors decoded by this repo's C core and by the
